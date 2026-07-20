@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+*.log
+*.checkpoint.json
+ae_config.toml
+# repro_cli.py default outputs and workspace
+repro_workspace/
+repro_report_*.md
+repro_report_*.json
+repro_report_*.pdf

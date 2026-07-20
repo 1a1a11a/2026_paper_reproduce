@@ -1,0 +1,182 @@
+# Paper Reproducibility Agent
+
+An autonomous agent that takes **just a paper PDF** (local path or URL) and produces a
+detailed **reproducibility report** — it finds the paper's open-source repository, clones it,
+installs and runs it, and (optionally) verifies the paper's claims **claim by claim** against
+the evidence it gathers.
+
+No conference metadata, submission system, or reviewer credentials required — point it at a
+paper and go.
+
+## Quick Start
+
+```bash
+pip install -r requirements.txt
+```
+
+Set an LLM backend API key (auto-detected — see [Configuration](#configuration)):
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...     # or GEMINI_API_KEY / OPENAI_API_KEY
+export GITHUB_TOKEN=ghp_...             # optional; raises the GitHub rate limit
+```
+
+```bash
+# reproduce — find the repo, clone it, follow its own instructions, run it
+python repro_cli.py run --pdf paper.pdf --mode reproduce
+
+# reproduce-deep — also plan an evaluation of the paper's claims and verify each one
+python repro_cli.py run --pdf paper.pdf --mode reproduce-deep
+
+# A paper URL works too (it is downloaded first)
+python repro_cli.py run --pdf https://arxiv.org/pdf/2401.01234.pdf --mode reproduce-deep
+
+# Give a repo hint if the paper doesn't print one (both modes still verify it)
+python repro_cli.py run --pdf paper.pdf --mode reproduce --repo https://github.com/owner/repo
+
+# Execute on a remote GPU box over SSH instead of the local machine
+python repro_cli.py run --pdf paper.pdf --mode reproduce-deep \
+    --vm-host gpu.example.edu --vm-user researcher --vm-key ~/.ssh/id_rsa --step-budget 120
+```
+
+By default the agent executes on the **local machine** (in `--workdir`, `repro_workspace/`
+by default) via subprocess, guarded by a dangerous-command safety filter and a
+secret-stripping environment. Point `--vm-host` at an SSH host to isolate execution on a
+dedicated (e.g. GPU) machine.
+
+## Two modes
+
+**Both modes first find the paper's open-source repository** (URL printed in the paper,
+else web/GitHub search) and clone it — they differ in how far they go:
+
+| Mode | What it does |
+|------|--------------|
+| **`reproduce`** | Finds & clones the repo, then follows the repo's **own** instructions (README/Dockerfile/scripts) to install and run it. Reports whether the artifact builds and runs and how well it matches the paper. |
+| **`reproduce-deep`** | Everything `reproduce` does, **plus** it derives an **evaluation plan** from the paper's specific claims and **executes every step** to determine, **claim by claim**, whether those claims actually hold. |
+
+Both modes end with the same structured report — an overall verdict
+(`reproducible` / `partially_reproducible` / `not_reproducible` / `inconclusive`), the
+repository it evaluated, a paper summary, the paper's claims, the evaluation plan and its
+outcomes, a per-claim verdict table, the exact reproduction steps followed, the environment,
+blockers, recommendations, and a full command execution log.
+
+## Options
+
+| Option | Description |
+|--------|-------------|
+| `--pdf PATH_OR_URL` | The paper PDF (required). A URL is downloaded into `--workdir`. |
+| `--mode reproduce\|reproduce-deep` | Which mode to run (default `reproduce`). |
+| `--repo URL` | Optional repository hint when the paper doesn't print one. |
+| `-o, --output FILE` | Report path (default `repro_report_<mode>.md`). A `.json` sidecar is written alongside Markdown. |
+| `--pdf-report/--no-pdf-report` | Also render a PDF report next to the Markdown (default on; needs `reportlab`). |
+| `--workdir DIR` | Where clones and outputs go (default `repro_workspace`). |
+| `--step-budget N` | Max shell commands the agent may run (default 60). |
+| `--max-iterations N` | Max agent loop iterations (default 200). |
+| `--vm-host/--vm-user/--vm-key/--vm-password/--vm-port` | Run on a remote SSH host instead of locally. |
+| `--resume/--no-resume` | Resume from a checkpoint if one exists (checkpoints are written next to the report). |
+
+## Output files
+
+For `--output report.md` the CLI writes:
+
+- `report.md` — the human-readable report,
+- `report.pdf` — the same report as a formatted PDF (unless `--no-pdf-report`),
+- `report.json` — the same report as structured JSON (machine-readable),
+- `report.actions.log` — a timestamped live log of every model/tool step,
+- `report.checkpoint.json` — resume state during the run (deleted on success).
+
+## Configuration
+
+Configuration is read from `ae_config.toml` (searched in the current directory, then your home
+directory) and from environment variables; **environment variables always win**. Copy
+`ae_config.toml.example` to `ae_config.toml`, or `.env.example` to `.env`, and fill in your
+values.
+
+### LLM Backend
+
+Auto-detected in this priority order (config-file keys count as well):
+
+| Priority | Backend | Trigger | Default model |
+|----------|---------|---------|---------------|
+| 1 | Gemini | `GEMINI_API_KEY` set (or `[gemini]` in config) | `gemini-2.5-flash` |
+| 2 | OpenAI-compatible | `OPENAI_API_KEY` set (or `[openai]` in config) | `gpt-4o` |
+| 3 | Anthropic | otherwise (`ANTHROPIC_API_KEY` / `[anthropic]`) | `claude-sonnet-4-6` |
+
+The Gemini backend uses the native `google-genai` SDK and works well with Google AI Studio API
+keys. The OpenAI backend works with OpenAI, Azure OpenAI, vLLM, Ollama, LM Studio, etc.
+
+If Gemini starts slowing down on a long paper, set `request_interval_seconds` to `2.0`–`5.0`
+and lower `rate_limit_retries` if you prefer to fail fast instead of waiting through repeated
+429s. If your OpenAI-compatible proxy returns HTTP 429 or quota errors, lower
+`max_completion_tokens` and set `request_interval_seconds` to `1.0`–`3.0`.
+
+Set `GITHUB_TOKEN` to raise the GitHub API rate limit used by repo inspection and search.
+
+Long or VM-heavy runs are checkpointed to `<report>.checkpoint.json` after each iteration and
+resume automatically if the run is restarted; the file is deleted once the run completes.
+
+## Architecture
+
+The `repro_cli.py` entry point and the `paper_agent/` package sit on top of a reusable
+`agent_core/` library — the provider-agnostic agent primitives (LLM backends, a normalized
+transcript, history eviction, checkpoint/resume) and the VM / GitHub / PDF / web execution
+tools.
+
+```
+repro_cli.py               CLI entry point (run); resolves the PDF, owns report I/O
+paper_agent/
+  agent.py                 ReproAgent — the reproduction loop
+  subagents.py             Focused sub-agents: summarize / find-repo / extract-claims / inspect-env
+                           (prep) and verify-claim / critique-report (post-loop review)
+  prompts.py               Mode-specific system prompts + initial-message builder
+  parsing.py               Parse/normalize/validate the <repro_report> JSON
+  report.py                Markdown and JSON report formatters
+  pdf_report.py            PDF report renderer (reportlab, from the structured report)
+  schema.py                Pydantic models (ReproReport, PaperSummary, ClaimVerdict, ...)
+  tools/
+    __init__.py            REPRO_TOOL_DEFINITIONS (the model-facing tool set)
+    session.py             ReproToolSession — per-run tool state + dispatch
+    local_pdf.py           Read the input PDF from disk; scan it for repo/archive links
+    search.py              web_search (DuckDuckGo) + search_github_repositories
+agent_core/                (shared, provider-agnostic primitives + execution tools)
+  client.py                Provider client factories + backend auto-detection
+  config.py                Config loader (ae_config.toml + env vars)
+  checkpoint.py            Save/resume progress so a long run survives a crash
+  history.py               Bound the transcript by evicting old tool results
+  review_parsing.py        Shared JSON coercion/normalization helpers
+  schema.py                Shared Pydantic models (VMContext, CommandLogEntry, ...)
+  llm/
+    transcript.py          Normalized Turn / ToolCall / ToolResult / LLMResponse
+    backends.py            Anthropic · OpenAI · Gemini adapters (render + parse)
+    retry.py               Shared rate-limit detection, backoff, request pacing
+  tools/
+    vm.py                  VMExecutor: SSH and local subprocess execution
+    github.py              Repo metadata, license, DOI checks
+    pdf.py                 PDF text extraction
+    web.py                 Generic HTTP fetch (plain-text page contents)
+```
+
+Internally, the work is split across focused **sub-agents** that each do one thing well. Three
+run concurrently in the **prep** phase and seed the main loop — one summarizes the paper, one
+finds the repository (reading the paper first, then searching), and (in `reproduce-deep`) one
+extracts the list of claims; a fourth then **inspects the repo** and produces a suggested
+install/run plan. After the main loop, two **review** sub-agents refine the report: in
+`reproduce-deep` a per-claim **adjudicator** independently judges each claim against the
+gathered execution evidence (fanned out one per claim), and a **report critic** checks the
+finished report for over-confidence and gaps, folding in a self-critique and conservatively
+downgrading an overstated verdict. Prep and review sub-agents run in parallel threads unless a
+request interval is configured (then they serialize to respect the pacing).
+
+**Adding an LLM provider** means writing one small adapter in `agent_core/llm/backends.py`
+(render a transcript to the native request, parse the response back) — not another copy of the
+loop.
+
+## Development
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest -q
+```
+
+> `agent_core/` is extracted from the MLSys'26 Artifact Evaluation reviewer, which shares the
+> same core; this repository is the standalone paper-reproducibility tool built on top of it.

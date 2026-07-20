@@ -1,0 +1,42 @@
+# ae_config.toml — Paper Reproducibility Agent configuration
+# Copy to ae_config.toml (or ~/.ae_config.toml) and fill in your values.
+# Environment variables always override values in this file.
+
+# -- LLM backend (choose one) --
+# Auto-detection priority: GEMINI_API_KEY → Gemini, OPENAI_API_KEY → OpenAI-compatible, otherwise Anthropic.
+
+[anthropic]
+api_key = "sk-ant-..."          # or set ANTHROPIC_API_KEY env var
+# base_url = "https://..."      # optional proxy (ANTHROPIC_BASE_URL)
+
+# [openai]                      # uncomment to use an OpenAI-compatible backend
+# api_key  = "sk-..."           # or set OPENAI_API_KEY env var
+# model    = "gpt-4o"           # optional (OPENAI_MODEL); default gpt-4o
+# base_url = "http://localhost:8000/v1"  # optional (OPENAI_BASE_URL); for vLLM / Ollama / etc.
+# max_completion_tokens = 2048  # optional (OPENAI_MAX_COMPLETION_TOKENS)
+# request_interval_seconds = 2.0  # optional (OPENAI_REQUEST_INTERVAL_SECONDS)
+# rate_limit_retries = 6  # optional (OPENAI_RATE_LIMIT_RETRIES)
+# retry_base_delay_seconds = 5.0  # optional (OPENAI_RETRY_BASE_DELAY_SECONDS)
+# retry_max_delay_seconds = 90.0  # optional (OPENAI_RETRY_MAX_DELAY_SECONDS)
+
+# [gemini]                      # uncomment to use Google AI Studio / Gemini API
+# api_key = "AIza..."           # or set GEMINI_API_KEY env var
+# model = "gemini-2.5-flash"    # optional (GEMINI_MODEL)
+# max_output_tokens = 2048      # optional (GEMINI_MAX_OUTPUT_TOKENS)
+# request_interval_seconds = 2.0  # optional (GEMINI_REQUEST_INTERVAL_SECONDS)
+# rate_limit_retries = 3          # optional (GEMINI_RATE_LIMIT_RETRIES)
+# retry_base_delay_seconds = 5.0  # optional (GEMINI_RETRY_BASE_DELAY_SECONDS)
+# retry_max_delay_seconds = 60.0  # optional (GEMINI_RETRY_MAX_DELAY_SECONDS)
+
+[github]
+token = "ghp_..."               # optional; raises API rate limit 60→5000/hr for repo lookup
+
+# -- Execution environment --
+# By default the agent runs commands on the LOCAL machine (no config needed).
+# Uncomment [vm] to isolate execution on a remote SSH host (e.g. a GPU box).
+# [vm]
+# host        = "gpu.example.edu"   # SSH hostname or IP (VM_HOST)
+# user        = "researcher"        # SSH username (VM_USER)
+# key_path    = "~/.ssh/id_rsa"     # path to SSH private key (VM_KEY_PATH)
+# port        = 22                  # SSH port (VM_PORT, default 22)
+# step_budget = 60                  # max shell commands the agent may run (VM_STEP_BUDGET)

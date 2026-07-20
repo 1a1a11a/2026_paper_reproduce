@@ -1,0 +1,26 @@
+{
+  "full_name": "example-org/example-artifact",
+  "description": "Code and data for the paper 'Example MLSys Paper'",
+  "private": false,
+  "stars": 42,
+  "forks": 8,
+  "default_branch": "main",
+  "last_push": "2026-02-01T12:00:00Z",
+  "license_spdx": "Apache-2.0",
+  "topics": ["machine-learning", "systems", "benchmark"],
+  "homepage": null,
+  "open_issues": 3,
+  "file_tree": [
+    "README.md",
+    "LICENSE",
+    "requirements.txt",
+    "Dockerfile",
+    "scripts/run_experiment.sh",
+    "scripts/reproduce_table2.sh",
+    "src/__init__.py",
+    "src/model.py",
+    "data/README.md",
+    "tests/test_model.py"
+  ],
+  "readme": "# Example MLSys Artifact\n\nThis repository contains code for reproducing the results in our paper.\n\n## Installation\n\n```bash\npip install -r requirements.txt\n```\n\n## Usage\n\nRun `scripts/run_experiment.sh` to reproduce Table 2.\n\n## License\n\nApache 2.0\n"
+}

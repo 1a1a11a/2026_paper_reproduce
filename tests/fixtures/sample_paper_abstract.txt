@@ -1,0 +1,5 @@
+We present ExampleSystem, a novel framework for efficient ML inference on heterogeneous hardware.
+ExampleSystem achieves 3x speedup over the prior state-of-the-art on standard benchmarks
+(MLPerf Inference v3.0) while reducing memory usage by 40%.
+Our artifact includes all code, scripts, and pre-trained models needed to reproduce Table 2 and Figure 4.
+A Docker image is provided for reproducibility.
