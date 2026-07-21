@@ -87,10 +87,10 @@ For `--output report.md` the CLI writes:
 
 ## Configuration
 
-Configuration is read from `ae_config.toml` (searched in the current directory, then your home
-directory) and from environment variables; **environment variables always win**. Copy
-`ae_config.toml.example` to `ae_config.toml`, or `.env.example` to `.env`, and fill in your
-values.
+Configuration comes from environment variables — a local `.env` is auto-loaded — and,
+optionally, an `ae_config.toml` file (searched in the current directory, then your home
+directory); **environment variables always win**. Copy `.env.example` to `.env` and fill in
+your values.
 
 ### LLM Backend
 

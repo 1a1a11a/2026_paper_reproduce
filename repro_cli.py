@@ -275,6 +275,16 @@ def run(
     action_log_path = out_path.with_suffix(".actions.log")
     logger, close_logger = _make_action_logger(action_log_path)
 
+    # CLI flags win; otherwise fall back to VM_* from .env / ae_config.toml so a
+    # configured remote host is honored without repeating it on every invocation.
+    cfg = Config()
+    vm_host = vm_host or cfg.vm_host
+    vm_user = vm_user or cfg.vm_user
+    vm_key = vm_key or cfg.vm_key_path
+    vm_password = vm_password or cfg.vm_password
+    if vm_port == 22 and cfg.vm_port != 22:
+        vm_port = cfg.vm_port
+
     vm_context = _build_vm_context(
         vm_host=vm_host, vm_user=vm_user, vm_key=vm_key,
         vm_password=vm_password, vm_port=vm_port, step_budget=step_budget,
