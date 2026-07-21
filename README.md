@@ -60,6 +60,24 @@ repository it evaluated, a paper summary, the paper's claims, the evaluation pla
 outcomes, a per-claim verdict table, the exact reproduction steps followed, the environment,
 blockers, recommendations, and a full command execution log.
 
+## Web dashboard
+
+Prefer a UI? `dashboard.py` is a dependency-free local control panel that **launches
+and monitors** runs — pick a PDF, mode, model, and execution target, click **Run**,
+and watch the pipeline live (stage tracker, metrics, log tail, a Stop button, and
+links to the finished report).
+
+```bash
+python dashboard.py                          # serves http://127.0.0.1:8765
+python dashboard.py --port 9000 --pdf-dir ~/papers
+```
+
+It reads the same `.env` / `ae_config.toml` configuration as the CLI (backend, model,
+VM host), populates the model dropdown from the provider's `/models`, spawns each run
+with the current Python (outputs isolated under `repro_workspace/`), and stops a run by
+killing its whole process group. Like the CLI, a **local** run executes the cloned
+repository's own commands on this machine; choose the VM target to run them remotely.
+
 ## Options
 
 | Option | Description |
