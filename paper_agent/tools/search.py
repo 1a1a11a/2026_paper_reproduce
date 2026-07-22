@@ -4,8 +4,9 @@ The AE reviewer is always handed a repo URL. This CLI often is not — mode 1's
 whole first job is to discover the open-source repo from the paper's text and
 the open web. Two complementary tools:
 
-* :func:`web_search` — a keyless DuckDuckGo scrape for general queries (paper
-  title + "github", project pages, etc.).
+* :func:`web_search` — general web search for a query (paper title + "github",
+  project pages, etc.). Prefers Google-backed engines (serper.dev or Google CSE)
+  when their API keys are set, and falls back to a keyless DuckDuckGo scrape.
 * :func:`search_github_repositories` — the GitHub repository-search API, which is
   often the best way to match a repo by paper title/keywords when it exists.
 
@@ -94,20 +95,81 @@ def _parse_ddg_results(body: str, max_results: int) -> list[dict]:
     return results
 
 
-def web_search(query: str, max_results: int = 8) -> str:
-    """Search the web (DuckDuckGo) and return ranked results as a JSON string.
+_SERPER_ENDPOINT = "https://google.serper.dev/search"
+_GOOGLE_CSE_ENDPOINT = "https://www.googleapis.com/customsearch/v1"
 
-    Tries the scrape-friendly "lite" endpoint first, then "html", retrying each
-    once — DuckDuckGo intermittently serves an empty anti-bot page. Degrades to a
-    ``note`` (never an exception) so the loop can fall back to paper-printed URLs.
+
+def _engine_order() -> list[str]:
+    """Engines to try, best first.
+
+    Google-backed engines are preferred when their keys are set (DuckDuckGo
+    scraping is thin and flaky); DuckDuckGo is always the keyless fallback.
+    ``WEB_SEARCH_ENGINE`` (serper | google | duckduckgo) forces one to the front
+    when it is actually available.
     """
-    if not query or not query.strip():
-        return json.dumps({"error": "Empty search query."})
+    candidates: list[str] = []
+    if os.environ.get("SERPER_API_KEY"):
+        candidates.append("serper")
+    if os.environ.get("GOOGLE_API_KEY") and os.environ.get("GOOGLE_CSE_ID"):
+        candidates.append("google_cse")
+    candidates.append("duckduckgo")
 
+    forced = os.environ.get("WEB_SEARCH_ENGINE", "").strip().lower()
+    forced = {"google": "google_cse", "cse": "google_cse", "ddg": "duckduckgo"}.get(forced, forced)
+    if forced in candidates:
+        candidates.remove(forced)
+        candidates.insert(0, forced)
+    return candidates
+
+
+def _serper_search(query: str, max_results: int) -> list[dict]:
+    """Google results via serper.dev (one API key, generous free tier)."""
+    key = os.environ.get("SERPER_API_KEY")
+    if not key:
+        raise RuntimeError("SERPER_API_KEY not set")
+    response = httpx.post(
+        _SERPER_ENDPOINT,
+        headers={"X-API-KEY": key, "Content-Type": "application/json"},
+        json={"q": query, "num": max(1, min(max_results, 10))},
+        timeout=20,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return [
+        {"title": it.get("title", ""), "url": it.get("link", ""), "snippet": it.get("snippet", "")}
+        for it in (data.get("organic") or [])[: max(1, max_results)]
+        if it.get("link")
+    ]
+
+
+def _google_cse_search(query: str, max_results: int) -> list[dict]:
+    """Google Programmable Search (Custom Search JSON API)."""
+    key = os.environ.get("GOOGLE_API_KEY")
+    cx = os.environ.get("GOOGLE_CSE_ID")
+    if not (key and cx):
+        raise RuntimeError("GOOGLE_API_KEY / GOOGLE_CSE_ID not set")
+    response = httpx.get(
+        _GOOGLE_CSE_ENDPOINT,
+        params={"key": key, "cx": cx, "q": query, "num": max(1, min(max_results, 10))},
+        timeout=20,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return [
+        {"title": it.get("title", ""), "url": it.get("link", ""), "snippet": it.get("snippet", "")}
+        for it in (data.get("items") or [])[: max(1, max_results)]
+        if it.get("link")
+    ]
+
+
+def _ddg_search(query: str, max_results: int) -> list[dict]:
+    """Keyless DuckDuckGo scrape: "lite" endpoint first, then "html", one retry each."""
     last_error = ""
     first = True
     for endpoint in _DDG_ENDPOINTS:
-        for attempt in range(2):
+        for _attempt in range(2):
             # DuckDuckGo rate-limits rapid scrapes with an empty challenge page;
             # a short backoff between attempts markedly improves the hit rate.
             if not first:
@@ -127,11 +189,41 @@ def web_search(query: str, max_results: int = 8) -> str:
                 continue
             results = _parse_ddg_results(response.text, max_results)
             if results:
-                return json.dumps({"query": query, "results": results}, indent=2)
-
-    note = "No results parsed (search engine returned no usable results"
+                return results
     if last_error:
-        note += f"; last error: {last_error}"
+        raise RuntimeError(last_error)
+    return []
+
+
+def web_search(query: str, max_results: int = 8) -> str:
+    """Search the web and return ranked ``{title, url, snippet}`` results as JSON.
+
+    Uses the best available engine — serper.dev or Google CSE when their API keys
+    are set, otherwise a keyless DuckDuckGo scrape — falling through to the next on
+    error/empty. Degrades to a ``note`` (never an exception) so the loop can fall
+    back to paper-printed URLs. The chosen engine is reported in ``engine``.
+    """
+    if not query or not query.strip():
+        return json.dumps({"error": "Empty search query."})
+
+    engines = {
+        "serper": _serper_search,
+        "google_cse": _google_cse_search,
+        "duckduckgo": _ddg_search,
+    }
+    errors: list[str] = []
+    for name in _engine_order():
+        try:
+            results = engines[name](query, max_results)
+        except Exception as exc:  # noqa: BLE001 - try the next engine, never crash
+            errors.append(f"{name}: {exc}")
+            continue
+        if results:
+            return json.dumps({"query": query, "engine": name, "results": results}, indent=2)
+
+    note = "No results parsed (search returned nothing"
+    if errors:
+        note += "; " + "; ".join(errors[:3])
     note += "). Prefer URLs printed in the paper, or search_github_repositories."
     return json.dumps({"query": query, "results": [], "note": note})
 

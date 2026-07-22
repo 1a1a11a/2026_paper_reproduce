@@ -54,8 +54,9 @@ REPRO_TOOL_DEFINITIONS = [
     {
         "name": "web_search",
         "description": (
-            "Search the web (DuckDuckGo). Use to find a paper's open-source repository, "
-            "project page, or documentation when the URL is not printed in the paper. "
+            "Search the web (Google via serper.dev / Google CSE when configured, else "
+            "DuckDuckGo). Use to find a paper's open-source repository, project page, or "
+            "documentation when the URL is not printed in the paper. "
             "Returns a ranked list of {title, url, snippet}."
         ),
         "input_schema": {

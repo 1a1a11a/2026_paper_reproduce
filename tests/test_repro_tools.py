@@ -275,6 +275,66 @@ def test_web_search_parses_lite_markup():
     assert out["results"][0]["title"] == "Example Project"
 
 
+def test_web_search_prefers_serper_when_key_set(monkeypatch):
+    monkeypatch.setenv("SERPER_API_KEY", "k")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    fake = MagicMock()
+    fake.raise_for_status = MagicMock()
+    fake.json.return_value = {
+        "organic": [{"title": "SkySync", "link": "https://github.com/skysync-project/skysync",
+                     "snippet": "s"}]
+    }
+    with patch.object(search.httpx, "post", return_value=fake) as post:
+        out = json.loads(search.web_search("skysync artifact"))
+    assert out["engine"] == "serper"
+    assert out["results"][0]["url"] == "https://github.com/skysync-project/skysync"
+    assert post.call_args[0][0] == search._SERPER_ENDPOINT
+
+
+def test_web_search_uses_google_cse_when_configured(monkeypatch):
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "k")
+    monkeypatch.setenv("GOOGLE_CSE_ID", "cx")
+    fake = MagicMock()
+    fake.raise_for_status = MagicMock()
+    fake.json.return_value = {"items": [{"title": "T", "link": "https://gitlab.com/g/p", "snippet": "s"}]}
+    with patch.object(search.httpx, "get", return_value=fake) as get:
+        out = json.loads(search.web_search("q"))
+    assert out["engine"] == "google_cse"
+    assert out["results"][0]["url"] == "https://gitlab.com/g/p"
+    assert get.call_args[0][0] == search._GOOGLE_CSE_ENDPOINT
+
+
+def test_web_search_falls_back_to_ddg_without_keys(monkeypatch):
+    for k in ("SERPER_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "WEB_SEARCH_ENGINE"):
+        monkeypatch.delenv(k, raising=False)
+    fake = MagicMock()
+    fake.text = _DDG_HTML
+    fake.raise_for_status = MagicMock()
+    with patch.object(search.httpx, "post", return_value=fake):
+        out = json.loads(search.web_search("fastmatmul github"))
+    assert out["engine"] == "duckduckgo"
+    assert out["results"][0]["url"] == "https://github.com/example/fastmatmul"
+
+
+def test_web_search_engine_error_falls_through(monkeypatch):
+    monkeypatch.setenv("SERPER_API_KEY", "k")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setattr(search.time, "sleep", lambda *_: None)
+
+    def post_side(url, *a, **k):
+        if url == search._SERPER_ENDPOINT:
+            raise search.httpx.ConnectError("serper down")
+        fake = MagicMock()
+        fake.text = _DDG_HTML
+        fake.raise_for_status = MagicMock()
+        return fake
+
+    with patch.object(search.httpx, "post", side_effect=post_side):
+        out = json.loads(search.web_search("fastmatmul github"))
+    assert out["engine"] == "duckduckgo"  # serper errored, fell through to DDG
+
+
 def test_github_search_parses():
     fake = MagicMock()
     fake.status_code = 200
