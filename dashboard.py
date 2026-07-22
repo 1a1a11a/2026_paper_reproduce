@@ -241,7 +241,7 @@ def parse_progress(rec: dict) -> dict:
         "tool_calls": log.count(": tool ") + log.count(": starting tool "),
         "commands": log.count("starting tool vm_run_command"),
         "elapsed": elapsed, "activity": act[:160], "log_lines": len(lines),
-        "tail": lines[-16:], "done": done,
+        "tail": lines, "done": done,  # full log — the client scrolls to the tail
         "task": derive_task(lines),
     }
     if done:
@@ -443,7 +443,7 @@ button{border:0;border-radius:9px;padding:9px 18px;font-size:14px;font-weight:60
 .rep-links a{font-size:12px;margin-right:10px;color:var(--acc);text-decoration:none}
 .blk{margin-top:8px;font-size:12px}.blk ul{margin:4px 0;padding-left:18px}
 details{margin-top:10px}summary{cursor:pointer;color:var(--mut);font-size:12px}
-pre.log{background:var(--logbg);color:var(--logfg);padding:11px;border-radius:8px;overflow:auto;font:11.5px/1.5 ui-monospace,Menlo,monospace;max-height:260px;margin:6px 0 0}
+pre.log{background:var(--logbg);color:var(--logfg);padding:11px;border-radius:8px;overflow:auto;font:11.5px/1.5 ui-monospace,Menlo,monospace;max-height:360px;margin:6px 0 0}
 .empty{color:var(--mut);text-align:center;padding:26px}
 </style></head><body><div class="wrap">
 <h1>Paper-Reproducibility Agent · Control Panel</h1>
@@ -529,14 +529,24 @@ function card(r){
       <div><b>${r.elapsed}</b><span>elapsed</span></div></div>
     <div class="activity">${r.status=="RUNNING"?'<span class="ld"></span>':""}${esc(r.activity)}</div>
     ${done}
-    <details ${r.status=="RUNNING"?"open":""}><summary>live log · ${r.log_lines} lines</summary>
-      <pre class="log">${r.tail.map(esc).join("\n")}</pre></details></div>`;
+    <details data-run="${r.id}" ${r.status=="RUNNING"?"open":""}><summary>live log · ${r.log_lines} lines</summary>
+      <pre class="log" data-log="${r.id}">${r.tail.map(esc).join("\n")}</pre></details></div>`;
 }
 function esc(s){return (s||"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
 async function tick(){
   try{const d=await (await fetch("/api/status")).json();
+    // Preserve per-run log scroll + open state across the full re-render so the
+    // log follows the tail (jumps to the last line) yet lets you scroll up to read.
+    const scroll={}, open={};
+    document.querySelectorAll("pre.log").forEach(el=>{
+      scroll[el.dataset.log]={bottom: el.scrollHeight-el.scrollTop-el.clientHeight<8, top: el.scrollTop};});
+    document.querySelectorAll("details[data-run]").forEach(x=>{open[x.dataset.run]=x.open;});
     $("#empty").style.display=d.runs.length?"none":"block";
     $("#runs").innerHTML=d.runs.map(card).join("");
+    document.querySelectorAll("details[data-run]").forEach(x=>{ if(x.dataset.run in open) x.open=open[x.dataset.run]; });
+    document.querySelectorAll("pre.log").forEach(el=>{
+      const p=scroll[el.dataset.log];
+      el.scrollTop=(!p||p.bottom)?el.scrollHeight:p.top;});  // new or following -> jump to last line
   }catch(e){}
 }
 init();tick();setInterval(tick,2000);
