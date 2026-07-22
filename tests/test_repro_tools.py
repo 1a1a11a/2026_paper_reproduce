@@ -90,6 +90,20 @@ def test_scan_links_strips_trailing_punctuation():
     assert links["github"] == ["https://github.com/foo/bar"]
 
 
+def test_scan_links_repairs_line_wrapped_url():
+    # PDF extraction routinely wraps a long URL across lines (real FAST'26 case:
+    # "https://github.com/\nskysync-project/skysync"). The scanner must stitch it.
+    text = "We have open-sourced SkySync at https://github.com/\nskysync-project/skysync ."
+    assert scan_paper_for_links(text)["github"] == [
+        "https://github.com/skysync-project/skysync"
+    ]
+
+
+def test_scan_links_repairs_space_after_scheme():
+    text = "Our code is at https:// github.com/owner/repo for reference."
+    assert scan_paper_for_links(text)["github"] == ["https://github.com/owner/repo"]
+
+
 def test_guess_title_skips_noise():
     text = "arXiv:2401.01234\n\nA Real Paper Title Here\nauthors\n"
     assert guess_title(text) == "A Real Paper Title Here"
