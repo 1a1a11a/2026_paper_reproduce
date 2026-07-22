@@ -485,3 +485,24 @@ def test_execution_log_built_from_vm_commands():
     report, _ = _run(ReproAgent(backend), dispatch_returns=vm_output)
     assert len(report.execution_log) == 1
     assert report.execution_log[0].command == "python run_benchmark.py"
+
+
+def test_tool_start_suffix_logs_full_command_untruncated():
+    # The action log must show the exact command being run, not a 220-char preview.
+    from paper_agent.agent import _tool_start_suffix
+
+    cmd = ("cd /a/very/long/workspace/" + "x" * 300
+           + " && git clone --depth 1 https://github.com/owner/repo.git")
+    suffix = _tool_start_suffix("vm_run_command", {"command": cmd})
+    assert f"command={cmd}" in suffix
+    assert "..." not in suffix  # not truncated
+
+
+def test_tool_start_suffix_still_redacts_secrets():
+    # Full command, but secret values are still redacted out of the log.
+    from paper_agent.agent import _tool_start_suffix
+
+    suffix = _tool_start_suffix("vm_run_command", {"command": "export API_KEY=supersecret && ./run"})
+    assert "supersecret" not in suffix
+    assert "[redacted]" in suffix
+    assert "./run" in suffix

@@ -130,15 +130,17 @@ def _emit(logger: Optional[Callable[[str], None]], message: str) -> None:
         pass
 
 
-def _single_line(text: object, limit: int = _LOG_PREVIEW_LIMIT) -> str:
+def _single_line(text: object, limit: int | None = _LOG_PREVIEW_LIMIT) -> str:
     preview = re.sub(r"\s+", " ", str(text or "")).strip()
-    return preview if len(preview) <= limit else preview[: limit - 3].rstrip() + "..."
+    if limit is None or len(preview) <= limit:
+        return preview  # limit=None -> collapse whitespace but never truncate
+    return preview[: limit - 3].rstrip() + "..."
 
 
-def _redact(command: object) -> str:
+def _redact(command: object, limit: int | None = _LOG_PREVIEW_LIMIT) -> str:
     redacted = _SENSITIVE_ASSIGN_RE.sub(r"\1=[redacted]", str(command or ""))
     redacted = _SENSITIVE_FLAG_RE.sub(r"\1[redacted]", redacted)
-    return _single_line(redacted)
+    return _single_line(redacted, limit)
 
 
 def _status_label(result_str: str) -> str:
@@ -156,8 +158,10 @@ def _tool_start_suffix(tool_name: str, tool_input: dict[str, Any]) -> str:
     if tool_name == "vm_run_command":
         parts = []
         if tool_input.get("cwd"):
-            parts.append(f"cwd={_single_line(tool_input['cwd'], 120)}")
-        command = _redact(tool_input.get("command", ""))
+            parts.append(f"cwd={_single_line(tool_input['cwd'], None)}")
+        # Log the exact command (secrets redacted, collapsed to one line for the
+        # line-based log) — never truncated, so the full command being run is visible.
+        command = _redact(tool_input.get("command", ""), limit=None)
         if command:
             parts.append(f"command={command}")
         return " | " + " | ".join(parts) if parts else ""

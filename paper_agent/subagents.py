@@ -128,7 +128,12 @@ def run_tool_subagent(
             else:
                 started_at = datetime.now(tz=timezone.utc)
                 started = time.monotonic()
-                _emit(action_logger, f"Sub-agent {label}: tool {call.name}")
+                # Show the exact command/args (same formatting as the main loop);
+                # lazy import avoids a circular import with paper_agent.agent.
+                from paper_agent.agent import _tool_start_suffix
+
+                _emit(action_logger, f"Sub-agent {label}: tool {call.name}"
+                      f"{_tool_start_suffix(call.name, call.arguments)}")
                 out = session.dispatch(call.name, call.arguments)
                 if tool_trace is not None:
                     tool_trace.append(
