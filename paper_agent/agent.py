@@ -112,13 +112,50 @@ _VERDICT_RANK = {
 _CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
 
 
-def _evidence_digest(report: ReproReport, max_entries: int = 40, max_chars: int = 6000) -> str:
-    """Compact text digest of what the run actually executed, for claim adjudication."""
-    lines: list[str] = []
-    for entry in report.execution_log[:max_entries]:
+def _evidence_digest(report: ReproReport, max_entries: int = 140, max_chars: int = 24000) -> str:
+    """Compact text digest of what the run actually executed, for claim adjudication.
+
+    Benchmarks run *after* environment setup, so their measured values live in the
+    later commands. A previous version kept only the first 40 commands (and 220
+    chars of each output), which fed the per-claim adjudicators nothing but setup
+    noise and collapsed every deep-mode verdict to ``not_attempted`` even when the
+    run had built the artifact and measured it. To avoid that, the digest has two
+    parts: (1) a one-line trace of every recent command, so an adjudicator can tell
+    whether a claim's experiment ran at all (the "attempted vs not_attempted"
+    distinction), and (2) fuller output for the commands most likely to carry
+    results — newest first — until the char budget is spent.
+    """
+    log = report.execution_log
+    entries = list(log[-max_entries:]) if len(log) > max_entries else list(log)
+    dropped = len(log) - len(entries)
+
+    trace: list[str] = []
+    if dropped > 0:
+        trace.append(
+            f"[... {dropped} earlier command(s) omitted; showing the {len(entries)} most recent ...]"
+        )
+    for entry in entries:
+        trace.append(f"$ {entry.command[:180]} (exit {entry.exit_code})")
+    trace_text = "\n".join(trace)
+
+    # Newest first: the final benchmark commands hold the measured values the
+    # adjudicator needs, so they must survive the char budget ahead of setup.
+    outputs: list[str] = []
+    budget = max_chars - len(trace_text)
+    for entry in reversed(entries):
+        if budget <= 0:
+            break
         out = (entry.stdout or entry.stderr or "").strip().replace("\n", " ")
-        lines.append(f"$ {entry.command[:160]} (exit {entry.exit_code}) -> {out[:220]}")
-    return "\n".join(lines)[:max_chars]
+        if not out:
+            continue
+        block = f"$ {entry.command[:180]} (exit {entry.exit_code}) -> {out[:1500]}"
+        outputs.append(block[:budget])
+        budget -= len(block) + 1
+
+    parts = ["Commands executed (oldest first):", trace_text]
+    if outputs:
+        parts += ["", "Output of the most recent commands (newest first):", "\n".join(outputs)]
+    return "\n".join(parts)
 
 
 def _emit(logger: Optional[Callable[[str], None]], message: str) -> None:
