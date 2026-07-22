@@ -51,6 +51,20 @@ def _esc(text: object) -> str:
     )
 
 
+# A table cell whose wrapped text is taller than one page makes reportlab raise
+# LayoutError (a single row cannot be split across pages), which would drop the
+# whole PDF. Clip very long cell text so no single row can exceed a page; the
+# untruncated text always remains in the .md / .json siblings.
+_CELL_CHAR_LIMIT = 2000
+
+
+def _clip(text: object, limit: int = _CELL_CHAR_LIMIT) -> str:
+    s = str(text)
+    if len(s) <= limit:
+        return s
+    return s[:limit] + " …[truncated — see .md/.json]"
+
+
 def render_pdf(report: ReproReport, out_path: str) -> str:
     """Write ``report`` as a PDF to ``out_path`` and return the path.
 
@@ -200,8 +214,8 @@ def render_pdf(report: ReproReport, out_path: str) -> str:
         for step in report.evaluation_plan:
             data.append([
                 para(_STEP_STATUS_LABELS.get(step.status, step.status), small),
-                para(step.step, small),
-                para(step.detail or "", small),
+                para(_clip(step.step), small),
+                para(_clip(step.detail or ""), small),
             ])
         story.append(wrap_table(data, [0.9 * inch, 2.5 * inch, 3.1 * inch]))
 
@@ -211,7 +225,7 @@ def render_pdf(report: ReproReport, out_path: str) -> str:
         data = [["Claim", "Status", "Confidence"]]
         for v in report.claim_verdicts:
             data.append([
-                para(v.claim, small),
+                para(_clip(v.claim), small),
                 para(_CLAIM_STATUS_LABELS.get(v.status, v.status), small),
                 para(v.confidence.capitalize(), small),
             ])
@@ -257,10 +271,10 @@ def render_pdf(report: ReproReport, out_path: str) -> str:
             data = [["Category", "Severity", "Confidence", "Concern"]]
             for c in report.integrity_concerns:
                 data.append([
-                    para(c.category, small),
+                    para(_clip(c.category), small),
                     para(c.severity.capitalize(), small),
                     para(c.confidence.capitalize(), small),
-                    para(c.description, small),
+                    para(_clip(c.description), small),
                 ])
             story.append(wrap_table(data, [1.5 * inch, 0.8 * inch, 0.9 * inch, 3.3 * inch]))
             for c in report.integrity_concerns:
@@ -287,15 +301,46 @@ def render_pdf(report: ReproReport, out_path: str) -> str:
                 para(e.step_number, small),
                 para("ok" if e.success else "FAIL", small),
                 para(f"{e.duration_seconds:.1f}s", small),
-                para(e.command, mono),
+                para(_clip(e.command), mono),
             ])
         story.append(wrap_table(data, [0.4 * inch, 0.7 * inch, 0.8 * inch, 4.6 * inch]))
 
-    doc = SimpleDocTemplate(
-        out_path, pagesize=LETTER,
-        leftMargin=0.9 * inch, rightMargin=0.9 * inch,
-        topMargin=0.8 * inch, bottomMargin=0.8 * inch,
-        title=f"Reproducibility Report — {report.paper.title}",
-    )
-    doc.build(story)
+    from reportlab.platypus.doctemplate import LayoutError  # noqa: PLC0415
+
+    def _make_doc() -> SimpleDocTemplate:
+        return SimpleDocTemplate(
+            out_path, pagesize=LETTER,
+            leftMargin=0.9 * inch, rightMargin=0.9 * inch,
+            topMargin=0.8 * inch, bottomMargin=0.8 * inch,
+            title=f"Reproducibility Report — {report.paper.title}",
+        )
+
+    try:
+        _make_doc().build(story)
+    except LayoutError:
+        # A flowable still didn't fit one page (e.g. an unusually large table).
+        # Never lose the PDF: emit a summary-only document and point at the full
+        # Markdown/JSON siblings, which always carry the complete report.
+        fallback: list = [
+            para("Reproducibility Report", h1),
+            Paragraph(f"<b>Paper:</b> {_esc(report.paper.title)}", small),
+            Paragraph(
+                f'<font color="{verdict_hex}"><b>Verdict: {_esc(verdict_label)} '
+                f'({report.confidence.capitalize()} confidence)</b></font>',
+                ParagraphStyle("Vf", parent=body, fontSize=13, leading=16),
+            ),
+            Spacer(1, 6),
+            para(
+                "A section of this report was too large to lay out on a page, so "
+                "this PDF shows the summary only — the full report (tables, "
+                "execution log, per-claim detail) is in the accompanying .md and "
+                ".json files.", small,
+            ),
+        ]
+        if report.summary:
+            fallback += [Spacer(1, 4), para(report.summary)]
+        if report.blockers:
+            fallback += section("Blockers")
+            fallback.append(bullets([_clip(b, 400) for b in report.blockers]))
+        _make_doc().build(fallback)
     return out_path

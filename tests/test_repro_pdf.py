@@ -54,6 +54,26 @@ def test_render_pdf_handles_empty_optional_sections(tmp_path):
     assert _pdf_bytes(out)[:5] == b"%PDF-"
 
 
+def test_render_pdf_survives_oversized_table_cell(tmp_path):
+    # A table cell whose wrapped text is taller than a page makes reportlab raise
+    # LayoutError (an unsplittable row), which previously dropped the whole PDF.
+    # The renderer must clip the cell / fall back so a valid PDF is still written.
+    from datetime import datetime, timezone
+
+    from paper_agent.schema import CommandLogEntry
+
+    huge = "python -c '" + ("x = 1; " * 4000) + "'"  # ~28k chars, taller than a page
+    report = _report(execution_log=[CommandLogEntry(
+        command=huge, cwd="/tmp", stdout="", stderr="", exit_code=0,
+        duration_seconds=1.0, timestamp=datetime.now(tz=timezone.utc),
+        success=True, step_number=1,
+    )])
+    out = render_pdf(report, str(tmp_path / "huge.pdf"))
+    data = _pdf_bytes(out)
+    assert data[:5] == b"%PDF-"
+    assert data.rstrip().endswith(b"%%EOF")
+
+
 def test_render_pdf_escapes_markup_characters(tmp_path):
     # Commands/claims with < > & must not break reportlab's mini-markup.
     from paper_agent.schema import ClaimVerdict
