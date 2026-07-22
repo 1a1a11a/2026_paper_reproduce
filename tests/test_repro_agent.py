@@ -415,6 +415,39 @@ def test_evidence_digest_summarizes_execution_log():
     assert "python bench.py" in digest and "2.4x" in digest and "exit 0" in digest
 
 
+def test_evidence_digest_keeps_late_benchmark_results():
+    """Regression: a benchmark's measured value must reach the claim adjudicator
+    even when it runs *after* the setup phase. The old digest kept only the first
+    40 commands, so later results were dropped and every deep-mode verdict
+    collapsed to not_attempted despite the run having built and measured the code.
+    """
+    from datetime import datetime, timezone
+
+    from paper_agent.agent import _evidence_digest
+    from paper_agent.schema import CommandLogEntry, PaperInfo, ReproReport
+
+    now = datetime.now(tz=timezone.utc)
+
+    def _entry(i: int, cmd: str, out: str) -> CommandLogEntry:
+        return CommandLogEntry(
+            command=cmd, stdout=out, stderr="", exit_code=0, duration_seconds=1.0,
+            timestamp=now, success=True, step_number=i,
+        )
+
+    # 60 setup commands, then the benchmark (index 60 — past the old 40 cutoff).
+    log = [_entry(i, f"sudo apt install pkg{i}", "ok") for i in range(60)]
+    log.append(_entry(60, "./skysync_f_test old new 0", "client sync time 1.769s speedup 2.34x"))
+
+    report = ReproReport(
+        mode="reproduce_deep", paper=PaperInfo(title="T"),
+        execution_log=log, timestamp=now, agent_model="m",
+    )
+    digest = _evidence_digest(report)
+    assert "skysync_f_test" in digest      # the benchmark command is visible
+    assert "2.34x" in digest               # and its measured value survived truncation
+    assert len(digest) < 30000             # still bounded
+
+
 def test_configured_request_interval():
     assert _configured_request_interval(RoutingBackend(_text(VALID_TEXT))) == 0.0  # no policy
     paced = RoutingBackend(_text(VALID_TEXT))
