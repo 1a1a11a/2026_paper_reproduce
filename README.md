@@ -132,6 +132,24 @@ and lower `rate_limit_retries` if you prefer to fail fast instead of waiting thr
 `max_completion_tokens` and set `request_interval_seconds` to `1.0`–`3.0`.
 
 Set `GITHUB_TOKEN` to raise the GitHub API rate limit used by repo inspection and search.
+Set `GITLAB_TOKEN` for private or self-hosted GitLab repo inspection.
+
+### Web search (optional)
+
+To find a repository the paper doesn't print, the agent searches the web. By default this
+is a keyless **DuckDuckGo** scrape (thin and flaky). For Google-quality results, set one of
+these (auto-detected; `WEB_SEARCH_ENGINE=serper|google|duckduckgo` forces one):
+
+- **Serper** (easiest — one key, Google results, ~2,500 free queries): sign up at
+  [serper.dev](https://serper.dev) and copy the key from the Dashboard into `SERPER_API_KEY`.
+- **Google Programmable Search** (Custom Search JSON API, 100 free queries/day) — two values:
+  1. **`GOOGLE_API_KEY`**: in the [Google Cloud Console](https://console.cloud.google.com/),
+     create/select a project, enable the
+     [Custom Search API](https://console.cloud.google.com/apis/library/customsearch.googleapis.com),
+     then **APIs & Services ▸ Credentials ▸ Create credentials ▸ API key**.
+  2. **`GOOGLE_CSE_ID`**: create an engine at
+     [programmablesearchengine.google.com](https://programmablesearchengine.google.com/),
+     set it to **"Search the entire web"**, and copy the **Search engine ID** (`cx`).
 
 Long or VM-heavy runs are checkpointed to `<report>.checkpoint.json` after each iteration and
 resume automatically if the run is restarted; the file is deleted once the run completes.
