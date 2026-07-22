@@ -18,6 +18,7 @@ the repo; they differ in how far they go.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from datetime import datetime, timezone
@@ -289,7 +290,28 @@ def run(
         vm_host=vm_host, vm_user=vm_user, vm_key=vm_key,
         vm_password=vm_password, vm_port=vm_port, step_budget=step_budget,
     )
-    where = "local machine" if vm_context.host == "local" else f"{vm_context.user}@{vm_context.host}"
+    # Pre-flight a configured remote VM so the run fails fast instead of silently
+    # falling back to local execution, and so the banner reflects the *actual*
+    # connection, not the intended target. (host="local" — via --vm-host local or
+    # no VM configured — is an intentional local run, so skip the probe.)
+    if vm_context.host.lower() not in ("local", "localhost", "127.0.0.1"):
+        from agent_core.tools.vm import VMExecutor
+
+        probe = VMExecutor(vm_context)
+        try:
+            probe_result = json.loads(probe.connect())
+        finally:
+            probe.close()
+        if probe_result.get("mode") != "ssh":
+            raise click.ClickException(
+                f"Configured VM {vm_context.user}@{vm_context.host}:{vm_context.port} is not "
+                f"reachable ({probe_result.get('error', 'unknown error')}). Fix the SSH connection "
+                "(check VM_HOST/VM_USER/VM_KEY_PATH in .env), or pass --vm-host local to run on "
+                "this machine on purpose."
+            )
+        where = f"{vm_context.user}@{vm_context.host} [ssh verified]"
+    else:
+        where = "local machine"
     console.print(f"[bold]Mode:[/bold] {mode}  [bold]Executing on:[/bold] {where}")
     console.print(f"[bold]Paper:[/bold] {title}")
 
