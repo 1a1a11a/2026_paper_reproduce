@@ -451,12 +451,16 @@ def inspect_environment(
 _VERIFY_SYSTEM = """\
 You are a reproduction adjudicator. You are given ONE claim from a paper and the evidence a
 reproduction run already gathered (the commands it ran and their output). Decide, rigorously and
-independently, whether that specific claim is reproduced by the evidence. You may read_local_pdf to
-confirm the paper's exact claimed value. Do NOT run code — judge only from the evidence provided.
+independently, whether that specific claim is reproduced by the evidence.
+
+The evidence digest below is your PRIMARY source, and the claim text already states the paper's
+claimed numbers — adjudicate directly from them. Call read_local_pdf ONLY if a specific claimed value
+you need is genuinely missing from both the claim text and the digest, and then read at most once. Do
+NOT run code. Decide as soon as you can and emit the <verdict> block promptly; do not keep browsing.
 
 Apply reasonable tolerance: systems/ML numbers vary, so a measured value close to the paper's (within
-a modest margin) counts as reproduced; a materially different or missing value does not. Be honest —
-"not_attempted" is correct when the evidence never exercised the claim.
+a modest margin) counts as reproduced; a materially different value is not_reproduced. Use
+"not_attempted" only when the evidence never exercised the claim (the experiment was not run).
 
 Output ONLY a single JSON block wrapped in <verdict> ... </verdict> with this shape:
 {
@@ -466,6 +470,29 @@ Output ONLY a single JSON block wrapped in <verdict> ... </verdict> with this sh
   "notes": "<the paper's claimed value vs. what was observed, and the tolerance you applied>"
 }
 Output the <verdict> block as the last thing you say."""
+
+
+_VERIFY_RETRY = (
+    "You did not output a <verdict> block. Do NOT call any tools. Using ONLY the claim and the "
+    "evidence already provided above, output your decision now as a single <verdict>...</verdict> "
+    "JSON block and nothing else."
+)
+
+
+def _coerce_verdict(data: dict, claim: str) -> Optional[dict[str, Any]]:
+    """Normalize a parsed <verdict> block into a claim-verdict dict; None if empty/unparsed."""
+    if not data:
+        return None
+    status = coerce_text(data.get("status")).lower().replace(" ", "_").replace("-", "_")
+    if status not in {"reproduced", "partially_reproduced", "not_reproduced", "not_attempted"}:
+        status = "not_attempted"
+    return {
+        "claim": claim,
+        "status": status,
+        "confidence": normalize_confidence(data.get("confidence", "low")),
+        "evidence": coerce_string_list(data.get("evidence")),
+        "notes": coerce_text(data.get("notes")),
+    }
 
 
 def verify_claim(
@@ -491,30 +518,34 @@ def verify_claim(
     parts.append("\nAdjudicate independently. Read the paper if you need the exact claimed value. Output <verdict> JSON.")
     user = "\n".join(parts)
 
-    fallback = {"claim": claim, "status": "not_attempted", "confidence": "low", "evidence": [], "notes": ""}
+    # "_unresolved" marks a result the adjudicator could not actually decide (it
+    # never emitted a parseable verdict), so the caller can keep the main run's own
+    # verdict for the claim instead of erasing it with a blank not_attempted.
+    fallback = {"claim": claim, "status": "not_attempted", "confidence": "low",
+                "evidence": [], "notes": "", "_unresolved": True}
     try:
         text = run_tool_subagent(
             backend, session, system=_VERIFY_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
-            label="verify_claim", max_iterations=6, action_logger=action_logger,
+            label="verify_claim", max_iterations=10, action_logger=action_logger,
         )
+        verdict = _coerce_verdict(_parse_tag(text, "verdict"), claim)
+        if verdict is None:
+            # The model spent its budget browsing without emitting a verdict. Force
+            # a tool-free, verdict-only turn: with no tools advertised a weak model
+            # reliably answers in text instead of calling read_local_pdf again.
+            _emit(action_logger, "Sub-agent verify_claim: no verdict; retrying verdict-only")
+            retry_text = run_tool_subagent(
+                backend, session, system=_VERIFY_SYSTEM,
+                user=f"{user}\n\n{_VERIFY_RETRY}", allowed_tools=[], tool_trace=tool_trace,
+                label="verify_claim", max_iterations=1, action_logger=action_logger,
+            )
+            verdict = _coerce_verdict(_parse_tag(retry_text, "verdict"), claim)
     except Exception as exc:  # noqa: BLE001
         _emit(action_logger, f"Sub-agent verify_claim failed: {exc}")
         return fallback
 
-    data = _parse_tag(text, "verdict")
-    if not data:
-        return fallback
-    status = coerce_text(data.get("status")).lower().replace(" ", "_").replace("-", "_")
-    if status not in {"reproduced", "partially_reproduced", "not_reproduced", "not_attempted"}:
-        status = "not_attempted"
-    return {
-        "claim": claim,
-        "status": status,
-        "confidence": normalize_confidence(data.get("confidence", "low")),
-        "evidence": coerce_string_list(data.get("evidence")),
-        "notes": coerce_text(data.get("notes")),
-    }
+    return verdict if verdict is not None else fallback
 
 
 # ---------------------------------------------------------------------------

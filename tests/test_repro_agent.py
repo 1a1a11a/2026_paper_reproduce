@@ -448,6 +448,81 @@ def test_evidence_digest_keeps_late_benchmark_results():
     assert len(digest) < 30000             # still bounded
 
 
+class _ConstBackend:
+    """Stateless backend: returns the same response to every call (thread-safe)."""
+    name = "fake"
+    model = "fake-model"
+
+    def __init__(self, response):
+        self._response = response
+        self.calls = 0
+
+    def generate(self, *, system, transcript, tools, max_tokens, on_retry=None):
+        self.calls += 1
+        return self._response
+
+
+def _verdict_text(obj):
+    return _text(f"<verdict>{json.dumps(obj)}</verdict>")
+
+
+def _deep_report(claim_verdicts, paper_claims=("C1",)):
+    from datetime import datetime, timezone
+    from paper_agent.schema import PaperInfo
+    return ReproReport(
+        mode="reproduce_deep", paper=PaperInfo(title="T"),
+        paper_claims=list(paper_claims), claim_verdicts=claim_verdicts,
+        timestamp=datetime.now(tz=timezone.utc), agent_model="m",
+    )
+
+
+def test_verify_claims_preserves_prior_when_adjudicator_never_verdicts():
+    from paper_agent.schema import ClaimVerdict
+    agent = ReproAgent(_ConstBackend(_text("no verdict at all")))
+    report = _deep_report([ClaimVerdict(
+        claim="C1", status="reproduced", confidence="high",
+        evidence=["measured 2.1x speedup"], notes="matches paper 2x")])
+    agent._verify_claims(MagicMock(), report, [])
+    # A good prior must NOT be erased when the adjudicator cannot conclude.
+    assert report.claim_verdicts[0].status == "reproduced"
+    assert report.claim_verdicts[0].evidence == ["measured 2.1x speedup"]
+
+
+def test_verify_claims_uses_fresh_verdict_over_prior():
+    from paper_agent.schema import ClaimVerdict
+    fresh = _verdict_text({"status": "not_reproduced", "confidence": "high",
+                           "evidence": ["measured 0.9x"], "notes": "below paper"})
+    agent = ReproAgent(_ConstBackend(fresh))
+    report = _deep_report([ClaimVerdict(
+        claim="C1", status="reproduced", confidence="high",
+        evidence=["measured 2.1x speedup"], notes="matches paper 2x")])
+    agent._verify_claims(MagicMock(), report, [])
+    # A real adjudicator verdict overrides the (optimistic) main-run prior.
+    assert report.claim_verdicts[0].status == "not_reproduced"
+
+
+def test_verify_claims_no_prior_falls_back_to_not_attempted():
+    agent = ReproAgent(_ConstBackend(_text("no verdict")))
+    report = _deep_report([])  # no prior verdicts to preserve
+    agent._verify_claims(MagicMock(), report, [])
+    assert report.claim_verdicts[0].status == "not_attempted"
+    assert report.claim_verdicts[0].claim == "C1"
+
+
+def test_verify_claims_matches_prior_by_normalized_text():
+    from paper_agent.schema import ClaimVerdict
+    agent = ReproAgent(_ConstBackend(_text("no verdict")))
+    # prior claim text differs from the paper_claims entry only by case/whitespace
+    report = _deep_report(
+        [ClaimVerdict(claim="C1 speedup  is 2x", status="reproduced", confidence="high",
+                      evidence=["2.1x"], notes="ok")],
+        paper_claims=["c1 speedup is 2x"],
+    )
+    agent._verify_claims(MagicMock(), report, [])
+    assert report.claim_verdicts[0].status == "reproduced"
+    assert report.claim_verdicts[0].evidence == ["2.1x"]
+
+
 def test_configured_request_interval():
     assert _configured_request_interval(RoutingBackend(_text(VALID_TEXT))) == 0.0  # no policy
     paced = RoutingBackend(_text(VALID_TEXT))

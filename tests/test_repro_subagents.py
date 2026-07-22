@@ -213,9 +213,39 @@ def test_verify_claim_parses_verdict():
 
 
 def test_verify_claim_fallback_on_missing_verdict():
-    out = verify_claim(FakeBackend([_text("no verdict")]), MagicMock(), claim="c", evidence_digest="")
+    # Both the first attempt and the forced verdict-only retry emit no verdict ->
+    # unresolved fallback (the marker lets the caller preserve the main-run prior).
+    out = verify_claim(
+        FakeBackend([_text("no verdict"), _text("still none")]),
+        MagicMock(), claim="c", evidence_digest="",
+    )
     assert out["status"] == "not_attempted"
     assert out["claim"] == "c"
+    assert out["_unresolved"] is True
+
+
+def test_verify_claim_retries_verdict_only_on_parse_miss():
+    # First attempt browses the PDF and ends without a verdict; the retry supplies it.
+    session = MagicMock()
+    session.dispatch.return_value = "some pdf text"
+    backend = FakeBackend([
+        _tool("c1", "read_local_pdf", {"section_hint": "full"}),
+        _text("still reading, no verdict yet"),
+        _tagged("verdict", {"status": "reproduced", "confidence": "high",
+                            "evidence": ["2.1x"], "notes": "ok"}),
+    ])
+    out = verify_claim(backend, session, claim="2x speedup", evidence_digest="$ bench -> 2.1x")
+    assert out["status"] == "reproduced"
+    assert "_unresolved" not in out
+    assert backend.calls[-1]["tools"] == []  # retry forced a tool-free, verdict-only turn
+
+
+def test_verify_claim_valid_verdict_first_try_no_retry():
+    backend = FakeBackend([_tagged("verdict", {"status": "not_reproduced", "confidence": "high",
+                                               "evidence": ["0.9x"], "notes": "below"})])
+    out = verify_claim(backend, MagicMock(), claim="c", evidence_digest="e")
+    assert out["status"] == "not_reproduced"
+    assert len(backend.calls) == 1  # parsed on the first attempt, no retry fired
 
 
 def test_verify_claim_evidence_and_prior_in_prompt():

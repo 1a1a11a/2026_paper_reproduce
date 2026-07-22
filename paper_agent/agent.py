@@ -158,6 +158,20 @@ def _evidence_digest(report: ReproReport, max_entries: int = 140, max_chars: int
     return "\n".join(parts)
 
 
+def _claim_key(text: str) -> str:
+    """Normalized key for matching a main-run verdict's claim to a paper_claims entry."""
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def _has_signal(verdict: ClaimVerdict) -> bool:
+    """True when a verdict carries information worth keeping over a blank fallback."""
+    return (
+        verdict.status != "not_attempted"
+        or bool(verdict.evidence)
+        or bool((verdict.notes or "").strip())
+    )
+
+
 def _emit(logger: Optional[Callable[[str], None]], message: str) -> None:
     if logger is None:
         return
@@ -661,8 +675,11 @@ class ReproAgent:
         """Fan out one focused adjudicator per claim over the gathered evidence."""
         claims = list(report.paper_claims)
         digest = _evidence_digest(report)
-        prior_by_claim = {
-            v.claim: f"status={v.status}; evidence={'; '.join(v.evidence[:4])}; notes={v.notes}"
+        # Structured priors (the main agent's own verdicts) keyed by normalized
+        # claim text, so an adjudicator that fails to answer cannot erase them.
+        prior_by_key = {_claim_key(v.claim): v for v in report.claim_verdicts}
+        prior_str_by_key = {
+            _claim_key(v.claim): f"status={v.status}; evidence={'; '.join(v.evidence[:4])}; notes={v.notes}"
             for v in report.claim_verdicts
         }
         _emit(self.action_logger, f"Verifying {len(claims)} claim(s) with per-claim adjudicators")
@@ -671,7 +688,7 @@ class ReproAgent:
         def _one(index: int) -> dict:
             return verify_claim(
                 self.backend, session, claim=claims[index], evidence_digest=digest,
-                prior=prior_by_claim.get(claims[index], ""),
+                prior=prior_str_by_key.get(_claim_key(claims[index]), ""),
                 tool_trace=traces[index], action_logger=self.action_logger,
             )
 
@@ -685,9 +702,31 @@ class ReproAgent:
 
         for trace in traces:
             tool_trace.extend(trace)
-        report.claim_verdicts = [ClaimVerdict(**r) for r in results]
-        reproduced = sum(1 for r in results if r["status"] == "reproduced")
-        _emit(self.action_logger, f"Per-claim verification: {reproduced}/{len(results)} reproduced")
+
+        # Merge, don't blindly overwrite: when an adjudicator could not produce a
+        # verdict (_unresolved), keep the main run's own verdict for that claim so a
+        # run that actually measured results is not collapsed to "not attempted". A
+        # real adjudicator verdict (even not_reproduced) still wins, so the
+        # independent check is preserved whenever it actually runs.
+        merged: list[ClaimVerdict] = []
+        preserved = 0
+        for index, result in enumerate(results):
+            unresolved = result.pop("_unresolved", False)
+            prior = prior_by_key.get(_claim_key(claims[index]))
+            if unresolved and prior is not None and _has_signal(prior):
+                # Kept the main run's own grade because independent per-claim
+                # verification could not conclude; mark it so the critic/reader
+                # knows it was not independently re-confirmed.
+                mark = "[kept from the main run; independent verification was inconclusive]"
+                marked_notes = f"{prior.notes} {mark}".strip() if prior.notes else mark
+                merged.append(prior.model_copy(update={"notes": marked_notes}))
+                preserved += 1
+            else:
+                merged.append(ClaimVerdict(**result))
+        report.claim_verdicts = merged
+        reproduced = sum(1 for v in merged if v.status == "reproduced")
+        suffix = f"; {preserved} preserved from the main run (adjudicator inconclusive)" if preserved else ""
+        _emit(self.action_logger, f"Per-claim verification: {reproduced}/{len(merged)} reproduced{suffix}")
         return report
 
     def _critique(
