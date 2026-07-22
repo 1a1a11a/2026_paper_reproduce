@@ -10,10 +10,18 @@ end and carries the repo URL and run instructions).
 
 from __future__ import annotations
 
+import os
 import re
 
 # A generous per-call cap; the agent can ask for a specific section to stay small.
 _DEFAULT_MAX_CHARS = 12000
+
+# Extracting a PDF's text is pure for a given file, but the agent and its
+# sub-agents call read_local_pdf many times per run (different sections/offsets).
+# Memoize the extracted text per (path, mtime, size) so the file is parsed once,
+# not on every call. The mtime+size key invalidates automatically if the file
+# changes, so a long-lived process (e.g. the dashboard server) stays correct.
+_TEXT_CACHE: dict[tuple, str] = {}
 
 # Case-insensitivity is scoped to the heading names; a global (?i) would let
 # the [A-Z] heading terminators match ordinary lowercase body lines, cutting
@@ -62,11 +70,28 @@ def _extract_section(text: str, hint: str) -> str:
 
 
 def read_local_pdf_text(pdf_path: str) -> str:
-    """Extract the full text of a local PDF, or a ``[bracketed]`` error string."""
+    """Extract the full text of a local PDF, or a ``[bracketed]`` error string.
+
+    The successfully extracted text is cached per (path, mtime, size); repeated
+    reads within a run reuse it instead of re-parsing the PDF. Error markers are
+    never cached, so a transient problem can recover on a later call.
+    """
     try:
         import PyPDF2  # type: ignore
     except ImportError:  # pragma: no cover - dependency guaranteed by requirements
         return "[PyPDF2 is not installed. Run: pip install pypdf2]"
+
+    try:
+        st = os.stat(pdf_path)
+    except FileNotFoundError:
+        return f"[PDF not found: {pdf_path}]"
+    except OSError as exc:  # noqa: BLE001 - surface a readable error to the model
+        return f"[Could not access PDF {pdf_path}: {exc}]"
+
+    key = (os.path.abspath(pdf_path), st.st_mtime_ns, st.st_size)
+    cached = _TEXT_CACHE.get(key)
+    if cached is not None:
+        return cached
 
     try:
         with open(pdf_path, "rb") as handle:
@@ -85,6 +110,8 @@ def read_local_pdf_text(pdf_path: str) -> str:
 
     if not text.strip():
         return f"[PDF at {pdf_path} yielded no extractable text — it may be scanned/image-based]"
+
+    _TEXT_CACHE[key] = text
     return text
 
 
@@ -92,20 +119,51 @@ def read_local_pdf(
     pdf_path: str,
     section_hint: str = "full",
     max_chars: int = _DEFAULT_MAX_CHARS,
+    offset: int = 0,
 ) -> str:
-    """Return text (or one section) from the input PDF, truncated to ``max_chars``.
+    """Return a window of one section of the input PDF.
 
     ``pdf_path`` is bound by the tool session to the run's input file — the model
-    only chooses the section and length, never an arbitrary path.
+    only chooses the section, length, and offset, never an arbitrary path.
+
+    The window is ``section[offset : offset + max_chars]``. When more of the
+    section remains, the result ends with the exact ``offset`` to pass next, so
+    the model can page through a long section/paper in a few reads instead of
+    re-reading or over-fetching.
     """
     text = read_local_pdf_text(pdf_path)
     if text.startswith("[") and text.endswith("]"):
         return text  # error marker — pass through unchanged
 
+    try:
+        offset = max(0, int(offset))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        max_chars = int(max_chars)
+    except (TypeError, ValueError):
+        max_chars = _DEFAULT_MAX_CHARS
+    if max_chars < 1:
+        max_chars = _DEFAULT_MAX_CHARS
+
     section = _extract_section(text, section_hint)
-    if len(section) > max_chars:
-        section = section[:max_chars] + f"\n... (truncated at {max_chars} chars)"
-    return section
+    total = len(section)
+    if total and offset >= total:
+        return (
+            f"[offset {offset} is past the end of this section "
+            f"({total} chars) — use a smaller offset]"
+        )
+
+    window = section[offset : offset + max_chars]
+    end = offset + len(window)
+    if end < total:
+        window += (
+            f"\n... (showing chars {offset}-{end} of {total}; call read_local_pdf "
+            f"again with offset={end} for the next part)"
+        )
+    elif offset > 0:
+        window += f"\n... (end of section; showed chars {offset}-{end} of {total})"
+    return window
 
 
 # ---------------------------------------------------------------------------

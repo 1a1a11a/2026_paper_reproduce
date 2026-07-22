@@ -20,8 +20,10 @@ REPRO_TOOL_DEFINITIONS = [
         "name": "read_local_pdf",
         "description": (
             "Read text from the input paper PDF (a local file already provided to you). "
-            "You do not pass a path — just choose a section and length. Use this first to "
-            "understand the paper's claims and to find the code/artifact URL and run instructions."
+            "You do not pass a path — just choose a section, length, and offset. Use this "
+            "first to understand the paper's claims and to find the code/artifact URL and "
+            "run instructions. If a result is truncated it tells you the exact offset to "
+            "pass next; page forward with that offset rather than re-reading from the start."
         ),
         "input_schema": {
             "type": "object",
@@ -34,6 +36,13 @@ REPRO_TOOL_DEFINITIONS = [
                 "max_chars": {
                     "type": "integer",
                     "description": "Maximum characters to return (default 12000).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": (
+                        "Start character offset within the section (default 0). Use the "
+                        "offset suggested at the end of a truncated result to read the next part."
+                    ),
                 },
             },
             "required": [],

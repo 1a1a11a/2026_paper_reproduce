@@ -37,7 +37,41 @@ def test_read_and_extract_sections(tmp_path):
 def test_read_local_pdf_truncates(tmp_path):
     path = write_sample_paper(str(tmp_path / "paper.pdf"))
     out = read_local_pdf(path, section_hint="full", max_chars=50)
-    assert "truncated at 50 chars" in out
+    # Truncated results advertise the next offset to page forward.
+    assert "offset=50" in out
+    assert "of " in out
+
+
+def test_read_local_pdf_offset_pages_forward(tmp_path):
+    path = write_sample_paper(str(tmp_path / "paper.pdf"))
+    full = read_local_pdf(path, section_hint="full", max_chars=10_000_000)  # whole section
+    page1 = read_local_pdf(path, section_hint="full", max_chars=40, offset=0)
+    page2 = read_local_pdf(path, section_hint="full", max_chars=40, offset=40)
+    # Each page is the corresponding slice of the section (before the note).
+    assert page1.split("\n... (")[0] == full[:40]
+    assert page2.split("\n... (")[0] == full[40:80]
+    assert page1 != page2
+
+
+def test_read_local_pdf_offset_past_end(tmp_path):
+    path = write_sample_paper(str(tmp_path / "paper.pdf"))
+    out = read_local_pdf(path, section_hint="abstract", offset=10_000_000)
+    assert out.startswith("[offset ") and "past the end" in out
+
+
+def test_read_local_pdf_text_is_cached(tmp_path, monkeypatch):
+    path = write_sample_paper(str(tmp_path / "paper.pdf"))
+    first = read_local_pdf_text(path)
+    assert "FastMatMul" in first
+    # A broken parser would corrupt a re-parse; the cached text must be served
+    # instead, proving the PDF is not re-parsed on every call.
+    import PyPDF2
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("should not re-parse")
+
+    monkeypatch.setattr(PyPDF2, "PdfReader", _boom)
+    assert read_local_pdf_text(path) == first
 
 
 def test_scan_links():
