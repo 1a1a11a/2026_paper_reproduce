@@ -178,6 +178,30 @@ _ARXIV_RE = re.compile(r"arxiv\.org/abs/(\d{4}\.\d{4,5})", re.IGNORECASE)
 _HF_RE = re.compile(r"https?://huggingface\.co/[^\s)\]\"'>]+")
 
 
+def _dewrap_urls(text: str) -> str:
+    """Repair URLs that PDF extraction split across lines, for link scanning.
+
+    Long URLs routinely wrap: ``https://github.com/`` on one line and
+    ``owner/repo`` on the next, or a space inserted right after the scheme
+    (``https:// github.com/...``). Both defeat the contiguous-URL regexes below,
+    so the paper's own artifact link is missed while cited-system URLs (which
+    happened to fit on one line) are picked up instead. Repair only obvious URL
+    continuations — a scheme followed by whitespace, or a fragment line-wrapped
+    right after ``/`` or ``-`` — so ordinary prose is left untouched. Used for
+    scanning only; the text the model reads is unchanged.
+    """
+    # Whitespace immediately after the scheme: "https:// github.com" -> "https://github.com"
+    text = re.sub(r"(https?://)\s+(?=\S)", r"\1", text)
+    # A URL fragment wrapped after '/' or '-' onto the next line. Repeat to
+    # stitch URLs split across more than two lines.
+    for _ in range(3):
+        new = re.sub(r"(https?://\S+[/-])[ \t]*\n[ \t]*(\S)", r"\1\2", text)
+        if new == text:
+            break
+        text = new
+    return text
+
+
 def _clean(url: str) -> str:
     # Strip trailing punctuation that PDF extraction often glues on.
     return url.rstrip(".,);]'\">").rstrip("/")
@@ -201,6 +225,7 @@ def scan_paper_for_links(text: str) -> dict[str, list[str]]:
     message so the agent doesn't have to rediscover URLs the paper already prints
     (though PDF extraction can mangle them, hence the cleanup above).
     """
+    text = _dewrap_urls(text)
     return {
         "github": _dedupe(_GITHUB_RE.findall(text)),
         "gitlab": _dedupe(_GITLAB_RE.findall(text)),
