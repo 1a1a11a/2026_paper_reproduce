@@ -148,8 +148,11 @@ these (auto-detected; `WEB_SEARCH_ENGINE=serper|google|duckduckgo` forces one):
      [Custom Search API](https://console.cloud.google.com/apis/library/customsearch.googleapis.com),
      then **APIs & Services ▸ Credentials ▸ Create credentials ▸ API key**.
   2. **`GOOGLE_CSE_ID`**: create an engine at
-     [programmablesearchengine.google.com](https://programmablesearchengine.google.com/),
-     set it to **"Search the entire web"**, and copy the **Search engine ID** (`cx`).
+     [programmablesearchengine.google.com](https://programmablesearchengine.google.com/controlpanel/create).
+     The creation form now requires at least one site, so add any placeholder (e.g.
+     `example.com`); then open the engine and, under **Setup ▸ Basics**, turn on the
+     **"Search the entire web"** toggle (you can then remove the placeholder site).
+     Copy the **Search engine ID** (`cx`) shown there.
 
 Long or VM-heavy runs are checkpointed to `<report>.checkpoint.json` after each iteration and
 resume automatically if the run is restarted; the file is deleted once the run completes.
