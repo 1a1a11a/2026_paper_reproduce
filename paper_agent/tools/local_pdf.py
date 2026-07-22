@@ -176,6 +176,20 @@ _ZENODO_RE = re.compile(r"https?://(?:www\.)?zenodo\.org/[^\s)\]\"'>]+")
 _DOI_RE = re.compile(r"https?://doi\.org/[^\s)\]\"'>]+")
 _ARXIV_RE = re.compile(r"arxiv\.org/abs/(\d{4}\.\d{4,5})", re.IGNORECASE)
 _HF_RE = re.compile(r"https?://huggingface\.co/[^\s)\]\"'>]+")
+# Non-GitHub code hosts that show up in papers (esp. anonymous.4open.science for
+# anonymized artifact evaluation). Kept as their own kinds so the seed hint is
+# explicit about the host, and so a self-hosted GitLab/Gitea is still surfaced.
+_BITBUCKET_RE = re.compile(r"https?://(?:www\.)?bitbucket\.org/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_CODEBERG_RE = re.compile(r"https?://codeberg\.org/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_GITEE_RE = re.compile(r"https?://gitee\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SOURCEHUT_RE = re.compile(r"https?://git\.sr\.ht/~[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_ANON4OPEN_RE = re.compile(r"https?://anonymous\.4open\.science/[^\s)\]\"'>]+")
+_OSF_RE = re.compile(r"https?://osf\.io/[A-Za-z0-9]+")
+# Self-hosted GitLab/Gitea/cgit (e.g. gitlab.example.edu/group/proj); excludes
+# the .com hosts already covered above, and requires an owner/repo-like path.
+_SELFHOSTED_GIT_RE = re.compile(
+    r"https?://(?:git|gitlab|gitea)\.(?!com/)(?!sr\.ht/)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[A-Za-z0-9_.~-]+/[A-Za-z0-9_.-]+"
+)
 
 
 def _dewrap_urls(text: str) -> str:
@@ -229,7 +243,14 @@ def scan_paper_for_links(text: str) -> dict[str, list[str]]:
     return {
         "github": _dedupe(_GITHUB_RE.findall(text)),
         "gitlab": _dedupe(_GITLAB_RE.findall(text)),
+        "bitbucket": _dedupe(_BITBUCKET_RE.findall(text)),
+        "codeberg": _dedupe(_CODEBERG_RE.findall(text)),
+        "gitee": _dedupe(_GITEE_RE.findall(text)),
+        "sourcehut": _dedupe(_SOURCEHUT_RE.findall(text)),
+        "anon_4open": _dedupe(_ANON4OPEN_RE.findall(text)),
+        "self_hosted_git": _dedupe(_SELFHOSTED_GIT_RE.findall(text)),
         "zenodo": _dedupe(_ZENODO_RE.findall(text)),
+        "osf": _dedupe(_OSF_RE.findall(text)),
         "doi": _dedupe(_DOI_RE.findall(text)),
         "arxiv": _dedupe(
             [f"https://arxiv.org/abs/{m}" for m in _ARXIV_RE.findall(text)]

@@ -270,10 +270,11 @@ def find_repository(
         parts.append(f"User-provided repository hint (verify it): {repo_hint}")
     if link_hints:
         printed = []
-        # Every kind scan_paper_for_links produces — the repo-discovery
-        # sub-agent is the hint's primary consumer.
-        for kind in ("github", "gitlab", "zenodo", "doi", "arxiv", "huggingface"):
-            urls = (link_hints or {}).get(kind) or []
+        # Render every kind scan_paper_for_links produces (incl. non-GitHub hosts
+        # like bitbucket / anonymous.4open.science / self-hosted GitLab), in the
+        # order the scanner emits them — the repo-discovery sub-agent is the
+        # hint's primary consumer, so new host kinds surface automatically.
+        for kind, urls in (link_hints or {}).items():
             if urls:
                 printed.append(f"  - {kind}: {', '.join(urls[:5])}")
         if printed:
