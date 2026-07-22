@@ -112,6 +112,82 @@ def _hms(line):
     return h * 3600 + mi * 60 + s
 
 
+# Friendly labels for the "current task" box (what the agent is doing right now).
+_TOOL_LABELS = {
+    "vm_run_command": ("Running command", "⚙️"),
+    "vm_connect": ("Connecting to the machine", "🔌"),
+    "vm_disconnect": ("Disconnecting", "🔌"),
+    "vm_read_file": ("Reading a file", "📄"),
+    "vm_upload_file": ("Uploading a file", "📤"),
+    "web_search": ("Searching the web", "🔎"),
+    "search_github_repositories": ("Searching GitHub", "🔎"),
+    "fetch_github_repo": ("Inspecting a GitHub repo", "🐙"),
+    "fetch_file_content": ("Reading a repo file", "📄"),
+    "check_license": ("Checking the license", "⚖️"),
+    "check_doi_or_archive": ("Checking DOI / archive", "🔗"),
+    "fetch_web_url": ("Fetching a web page", "🌐"),
+    "read_local_pdf": ("Reading the paper", "📖"),
+    "extract_pdf_text": ("Reading a PDF", "📖"),
+}
+_SUBAGENT_LABELS = {
+    "summarize_paper": "Summarizing the paper",
+    "find_repository": "Finding the repository",
+    "extract_claims": "Extracting the claims",
+    "inspect_env": "Inspecting the environment",
+    "audit_integrity": "Auditing evaluation integrity",
+    "verify_claim": "Verifying a claim",
+    "critique_report": "Critiquing the report",
+}
+
+
+def derive_task(lines: list[str]) -> dict:
+    """Best-effort high-level 'what's happening now' from the action log.
+
+    Scans from the end for the most recent concrete step — the claim being
+    verified, the command being run, the tool/sub-agent active — skipping the
+    generic 'requesting model response' waits so the box shows the real task.
+    """
+    def clip(s: str, n: int = 320) -> str:
+        s = " ".join(s.split())
+        return s if len(s) <= n else s[:n] + " …"
+
+    thinking = False
+    for raw in reversed(lines[-80:]):
+        t = re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", raw).strip()
+        if t.startswith("Waiting"):
+            continue
+        m = re.search(r"verifying claim\s*[—:\-]\s*(.+)", t)
+        if m:
+            return {"label": "Verifying claim", "detail": clip(m.group(1)), "icon": "🔬", "mono": False}
+        m = re.search(r"starting tool vm_run_command\s*\|\s*command=(.+)", t)
+        if m:
+            return {"label": "Running command", "detail": clip(m.group(1)), "icon": "⚙️", "mono": True}
+        m = re.search(r"starting tool ([a-z_]+)", t)
+        if m:
+            lbl, ic = _TOOL_LABELS.get(m.group(1), ("Using " + m.group(1), "🛠️"))
+            return {"label": lbl, "detail": "", "icon": ic, "mono": False}
+        if re.match(r"Verifying \d+ claim", t):
+            return {"label": "Verifying claims", "detail": clip(t), "icon": "🔬", "mono": False}
+        if t.startswith("Per-claim verification"):
+            return {"label": "Claim verification", "detail": clip(t), "icon": "✓", "mono": False}
+        if "Run completed" in t or "Repair attempt" in t:
+            return {"label": "Finalizing the report", "detail": "", "icon": "📝", "mono": False}
+        m = re.search(r"^Sub-agent:\s*(.+)", t)
+        if m:
+            return {"label": clip(m.group(1))[:1].upper() + clip(m.group(1))[1:], "detail": "", "icon": "🧭", "mono": False}
+        m = re.search(r"^Sub-agent ([a-z_]+): tool ([a-z_]+)", t)
+        if m:
+            sa = _SUBAGENT_LABELS.get(m.group(1), m.group(1))
+            tl = _TOOL_LABELS.get(m.group(2), ("using " + m.group(2), ""))[0].lower()
+            return {"label": sa, "detail": tl, "icon": "🧭", "mono": False}
+        if "requesting model response" in t:
+            thinking = True
+            continue
+    if thinking:
+        return {"label": "Thinking", "detail": "planning the next step…", "icon": "💭", "mono": False}
+    return {"label": "Starting…", "detail": "", "icon": "⏳", "mono": False}
+
+
 def parse_progress(rec: dict) -> dict:
     log_p = Path(rec["log"])
     log = log_p.read_text(errors="replace") if log_p.exists() else ""
@@ -166,6 +242,7 @@ def parse_progress(rec: dict) -> dict:
         "commands": log.count("starting tool vm_run_command"),
         "elapsed": elapsed, "activity": act[:160], "log_lines": len(lines),
         "tail": lines[-16:], "done": done,
+        "task": derive_task(lines),
     }
     if done:
         try:
@@ -355,6 +432,12 @@ button{border:0;border-radius:9px;padding:9px 18px;font-size:14px;font-weight:60
 .metrics b{font-size:17px;display:block}.metrics span{color:var(--mut);font-size:11px}
 .activity{font-family:ui-monospace,Menlo,monospace;font-size:12px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:7px 10px;margin:6px 0;display:flex;gap:8px;align-items:center}
 .ld{width:8px;height:8px;border-radius:99px;background:#16a34a;flex:none;animation:p 1.2s infinite}
+.taskbox{display:flex;gap:10px;align-items:flex-start;background:color-mix(in srgb,var(--acc) 10%,transparent);border:1px solid color-mix(in srgb,var(--acc) 34%,transparent);border-radius:11px;padding:11px 13px;margin:12px 0}
+.taskbox .ic{font-size:18px;line-height:1.25;flex:none}
+.taskbox .tk{min-width:0}
+.taskbox .tl{font-weight:700;font-size:13px;color:var(--acc);text-transform:uppercase;letter-spacing:.03em}
+.taskbox .td{font-size:13.5px;color:var(--fg);margin-top:3px;word-break:break-word}
+.taskbox .td.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px;white-space:pre-wrap}
 .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:10px 0}
 .kv{background:var(--bg);border:1px solid var(--bd);border-radius:9px;padding:8px 10px}.kv span{color:var(--mut);font-size:11px;display:block}.kv b{font-size:13px;word-break:break-all}
 .rep-links a{font-size:12px;margin-right:10px;color:var(--acc);text-decoration:none}
@@ -428,12 +511,17 @@ function card(r){
       <div class="rep-links">${["md","json","pdf"].filter(f=>rp.files[f]).map(f=>`<a href="/api/report?id=${r.id}&fmt=${f}" target="_blank">${f} report ↗</a>`).join("")}</div>
       ${rp.blockers&&rp.blockers.length?`<div class="blk">Blockers:<ul>${rp.blockers.map(b=>`<li>${esc(b).slice(0,160)}</li>`).join("")}</ul></div>`:""}`;}
   const stopBtn=r.status=="RUNNING"?`<button class="stop" onclick="stop('${r.id}')">■ Stop</button>`:"";
+  const tk=r.task||{};
+  const taskBox=(r.status=="RUNNING"&&tk.label)?`<div class="taskbox"><span class="ic">${tk.icon||"▶"}</span>`+
+    `<div class="tk"><div class="tl">${esc(tk.label)}</div>`+
+    `${tk.detail?`<div class="td${tk.mono?' mono':''}">${esc(tk.detail)}</div>`:""}</div></div>`:"";
   return `<div class="card">
     <div class="chead"><div><h3>${esc(r.pdf)}</h3>
       <div class="meta">${r.mode} · ${esc(r.model)} · ${esc(r.where)} · ${r.id}</div></div>
       <div style="display:flex;gap:8px;align-items:center">${stopBtn}
       <span class="badge" style="background:${col}">${esc(badge)}</span></div></div>
     ${stageBar(r.stage,r.status)}
+    ${taskBox}
     <div class="metrics">
       <div><b>${r.iterations}</b><span>iterations</span></div>
       <div><b>${r.tool_calls}</b><span>tool calls</span></div>
