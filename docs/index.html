@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Paper-Reproducibility Agent</title>
+<meta name="description" content="An autonomous agent that turns a paper PDF into a detailed, claim-by-claim reproducibility report.">
+<style>
+:root{
+  --bg:#f7f8fa;--fg:#0f172a;--mut:#5b6675;--card:#fff;--bd:#e4e8ee;--acc:#2563eb;--acc2:#16a34a;
+  --logbg:#0b1020;--logfg:#c8d3f5;--chip:#eef2f8;--shadow:0 1px 3px rgba(15,23,42,.06),0 8px 24px rgba(15,23,42,.05);
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0a0e15;--fg:#e6eaf1;--mut:#98a3b3;--card:#131a25;--bd:#232e3d;--acc:#5b8cff;--acc2:#3ecf7e;
+  --logbg:#070a11;--logfg:#bcc9ef;--chip:#1a2432;--shadow:0 1px 3px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.35);
+}}
+:root[data-theme=light]{--bg:#f7f8fa;--fg:#0f172a;--mut:#5b6675;--card:#fff;--bd:#e4e8ee;--acc:#2563eb;--acc2:#16a34a;--logbg:#0b1020;--logfg:#c8d3f5;--chip:#eef2f8;--shadow:0 1px 3px rgba(15,23,42,.06),0 8px 24px rgba(15,23,42,.05)}
+:root[data-theme=dark]{--bg:#0a0e15;--fg:#e6eaf1;--mut:#98a3b3;--card:#131a25;--bd:#232e3d;--acc:#5b8cff;--acc2:#3ecf7e;--logbg:#070a11;--logfg:#bcc9ef;--chip:#1a2432;--shadow:0 1px 3px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.35)}
+
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  -webkit-font-smoothing:antialiased}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:1000px;margin:0 auto;padding:0 22px}
+code,kbd{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+/* nav */
+nav{position:sticky;top:0;z-index:20;backdrop-filter:blur(10px);
+  background:color-mix(in srgb,var(--bg) 82%,transparent);border-bottom:1px solid var(--bd)}
+nav .wrap{display:flex;align-items:center;gap:18px;height:58px}
+nav .brand{font-weight:700;letter-spacing:-.01em;margin-right:auto;display:flex;align-items:center;gap:9px}
+nav .brand .dot{width:10px;height:10px;border-radius:99px;background:var(--acc2);box-shadow:0 0 0 4px color-mix(in srgb,var(--acc2) 22%,transparent)}
+nav .links{display:flex;gap:20px}
+nav .links a{color:var(--mut);font-size:14px;font-weight:500}
+nav .links a:hover{color:var(--fg);text-decoration:none}
+.tgl{border:1px solid var(--bd);background:var(--card);color:var(--fg);border-radius:9px;
+  padding:6px 10px;font-size:13px;cursor:pointer}
+@media(max-width:720px){nav .links{display:none}}
+
+/* hero */
+.hero{padding:74px 0 46px;text-align:center;position:relative;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:-40% 0 auto 0;height:420px;z-index:-1;
+  background:radial-gradient(60% 100% at 50% 0%,color-mix(in srgb,var(--acc) 20%,transparent),transparent 70%)}
+.hero .pill{display:inline-block;font-size:12.5px;font-weight:600;color:var(--acc);
+  background:color-mix(in srgb,var(--acc) 12%,transparent);border:1px solid color-mix(in srgb,var(--acc) 26%,transparent);
+  padding:5px 12px;border-radius:99px;margin-bottom:20px}
+.hero h1{font-size:clamp(30px,5vw,50px);line-height:1.08;letter-spacing:-.025em;margin:0 0 16px}
+.hero h1 .g{background:linear-gradient(100deg,var(--acc),var(--acc2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{font-size:clamp(16px,2vw,19px);color:var(--mut);max-width:660px;margin:0 auto 28px}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.btn{border-radius:11px;padding:11px 20px;font-size:15px;font-weight:600;border:1px solid var(--bd);cursor:pointer}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.primary:hover{filter:brightness(1.07);text-decoration:none}
+.btn.ghost{background:var(--card);color:var(--fg)}.btn.ghost:hover{border-color:var(--acc);text-decoration:none}
+
+/* sections */
+section{padding:44px 0;border-top:1px solid var(--bd)}
+section.plain{border-top:0}
+h2{font-size:clamp(22px,3vw,29px);letter-spacing:-.02em;margin:0 0 6px}
+.lead{color:var(--mut);margin:0 0 26px;max-width:680px}
+.eyebrow{text-transform:uppercase;letter-spacing:.08em;font-size:12px;font-weight:700;color:var(--acc);margin-bottom:8px}
+
+/* feature grid */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(228px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:15px;padding:20px;box-shadow:var(--shadow)}
+.card .ic{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;font-size:19px;
+  background:color-mix(in srgb,var(--acc) 12%,transparent);margin-bottom:12px}
+.card h3{margin:0 0 6px;font-size:16.5px}
+.card p{margin:0;color:var(--mut);font-size:14.5px}
+
+/* modes */
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:680px){.modes{grid-template-columns:1fr}}
+.mode{background:var(--card);border:1px solid var(--bd);border-radius:15px;padding:22px;box-shadow:var(--shadow)}
+.mode.deep{border-color:color-mix(in srgb,var(--acc) 45%,var(--bd))}
+.mode .tag{font-family:ui-monospace,monospace;font-size:13px;font-weight:700;color:var(--acc);margin-bottom:4px}
+.mode h3{margin:0 0 10px;font-size:18px}
+.mode ul{margin:0;padding-left:18px;color:var(--mut);font-size:14.5px}.mode li{margin:6px 0}
+
+/* pipeline */
+.pipe{display:flex;align-items:stretch;gap:0;flex-wrap:wrap;margin-top:8px}
+.stage{flex:1;min-width:150px;background:var(--card);border:1px solid var(--bd);border-radius:13px;padding:15px;position:relative;margin:6px}
+.stage .n{font-family:ui-monospace,monospace;font-size:12px;color:var(--acc);font-weight:700}
+.stage h4{margin:4px 0 5px;font-size:14.5px}
+.stage p{margin:0;color:var(--mut);font-size:13px}
+.subagents{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.chip{background:var(--chip);border:1px solid var(--bd);border-radius:99px;padding:5px 12px;font-size:12.5px;color:var(--fg);font-family:ui-monospace,monospace}
+
+/* dashboard mock */
+.dash{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px;box-shadow:var(--shadow)}
+.dash .bar{display:flex;gap:7px;margin-bottom:14px}
+.dash .bar i{width:11px;height:11px;border-radius:99px;background:var(--bd)}
+.dash .bar i:first-child{background:#ff5f57}.dash .bar i:nth-child(2){background:#febc2e}.dash .bar i:nth-child(3){background:#28c840}
+.runcard{border:1px solid var(--bd);border-radius:12px;padding:14px;background:var(--bg)}
+.runhead{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px}
+.runhead h4{margin:0;font-size:14.5px}
+.runhead .meta{color:var(--mut);font-size:12px}
+.badge{color:#fff;background:var(--acc);border-radius:99px;padding:3px 11px;font-size:11.5px;font-weight:600}
+.stg{display:flex;align-items:center;gap:2px;flex-wrap:wrap;margin-bottom:12px}
+.stg .s{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--mut)}
+.stg .s .d{width:9px;height:9px;border-radius:99px;background:var(--bd)}
+.stg .s.on{color:var(--fg)}.stg .s.on .d{background:var(--acc2)}
+.stg .s.cur{color:var(--acc);font-weight:600}.stg .s.cur .d{background:var(--acc);animation:pulse 1.3s infinite}
+.stg .c{flex:1;height:2px;background:var(--bd);margin:0 5px;min-width:8px}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--acc) 55%,transparent)}50%{box-shadow:0 0 0 6px transparent}}
+.mrow{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}
+.mrow div{background:var(--card);border:1px solid var(--bd);border-radius:9px;padding:8px;text-align:center}
+.mrow b{display:block;font-size:16px}.mrow span{font-size:11px;color:var(--mut)}
+.aline{font-family:ui-monospace,monospace;font-size:12px;background:var(--card);border:1px solid var(--bd);
+  border-radius:8px;padding:7px 10px;display:flex;gap:8px;align-items:center;color:var(--fg)}
+.aline .ld{width:8px;height:8px;border-radius:99px;background:var(--acc2);animation:pulse 1.3s infinite;flex:none}
+
+/* code */
+pre{background:var(--logbg);color:var(--logfg);border-radius:12px;padding:16px 18px;overflow-x:auto;
+  font-size:13.5px;line-height:1.6;border:1px solid var(--bd)}
+pre .c{color:#7f8bb0}pre .p{color:#8ee6a8}pre .f{color:#f0b072}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:680px){.two{grid-template-columns:1fr}}
+
+/* table */
+table{width:100%;border-collapse:collapse;font-size:14px;background:var(--card);border:1px solid var(--bd);border-radius:12px;overflow:hidden}
+th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--bd);vertical-align:top}
+th{font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+tr:last-child td{border-bottom:0}
+td code{background:var(--chip);padding:1px 6px;border-radius:5px;font-size:12.5px}
+.tblwrap{overflow-x:auto}
+
+.note{background:color-mix(in srgb,var(--acc) 8%,transparent);border:1px solid color-mix(in srgb,var(--acc) 28%,transparent);
+  border-radius:12px;padding:14px 16px;font-size:14px;color:var(--fg)}
+.note b{color:var(--acc)}
+footer{border-top:1px solid var(--bd);padding:30px 0 50px;color:var(--mut);font-size:13.5px;text-align:center}
+.verdicts{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.v{border-radius:99px;padding:3px 11px;font-size:12px;font-weight:600;color:#fff}
+</style>
+</head>
+<body>
+
+<nav><div class="wrap">
+  <div class="brand"><span class="dot"></span>Paper-Reproducibility Agent</div>
+  <div class="links">
+    <a href="#what">Overview</a>
+    <a href="#modes">Modes</a>
+    <a href="#pipeline">Pipeline</a>
+    <a href="#dashboard">Dashboard</a>
+    <a href="#quickstart">Quick start</a>
+    <a href="#config">Config</a>
+  </div>
+  <button class="tgl" id="tgl" aria-label="Toggle theme">◐ Theme</button>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <span class="pill">Point it at a paper — get a reproducibility report</span>
+  <h1>Turn a paper PDF into a<br><span class="g">claim-by-claim reproducibility report</span></h1>
+  <p>An autonomous agent that takes <b>just a paper PDF</b> (local path or URL), finds its
+     open-source repository, clones it, installs and runs it, and verifies the paper's claims
+     against the evidence it gathers — no conference metadata or reviewer credentials required.</p>
+  <div class="cta">
+    <a class="btn primary" href="#quickstart">Get started</a>
+    <a class="btn ghost" href="#dashboard">See the dashboard</a>
+  </div>
+</div></header>
+
+<section id="what"><div class="wrap">
+  <div class="eyebrow">What it does</div>
+  <h2>From PDF to verdict, autonomously</h2>
+  <p class="lead">The agent reads the paper, locates and clones the artifact, follows the repo's own
+     instructions to build and run it, and produces a structured report.</p>
+  <div class="grid">
+    <div class="card"><div class="ic">📄</div><h3>Just a PDF</h3>
+      <p>A local path or a URL — it's downloaded and read. Title, abstract, and repo/archive links
+         are pre-scanned to seed the run.</p></div>
+    <div class="card"><div class="ic">🔎</div><h3>Finds the repo</h3>
+      <p>Reads the URL printed in the paper first, then falls back to web &amp; GitHub search when the
+         paper doesn't name one.</p></div>
+    <div class="card"><div class="ic">⚙️</div><h3>Builds &amp; runs it</h3>
+      <p>Follows the README / Dockerfile / scripts on the local machine or a remote SSH/GPU host,
+         guarded by a dangerous-command safety filter.</p></div>
+    <div class="card"><div class="ic">✅</div><h3>Verifies claims</h3>
+      <p>In deep mode, derives an evaluation plan from the paper's claims and adjudicates each one
+         against the execution evidence.</p></div>
+  </div>
+</div></section>
+
+<section id="modes"><div class="wrap">
+  <div class="eyebrow">Two modes</div>
+  <h2>Both find &amp; clone the repo — they differ in how far they go</h2>
+  <p class="lead">Every run ends with the same structured report: an overall verdict, the repository,
+     a paper summary, the reproduction steps followed, blockers, and a full command log.</p>
+  <div class="modes">
+    <div class="mode">
+      <div class="tag">--mode reproduce</div>
+      <h3>Reproduce</h3>
+      <ul>
+        <li>Finds &amp; clones the paper's repository</li>
+        <li>Follows the repo's <b>own</b> instructions to install and run it</li>
+        <li>Reports whether the artifact builds, runs, and matches the paper</li>
+      </ul>
+    </div>
+    <div class="mode deep">
+      <div class="tag">--mode reproduce-deep</div>
+      <h3>Reproduce&nbsp;·&nbsp;deep</h3>
+      <ul>
+        <li>Everything <b>reproduce</b> does, plus…</li>
+        <li>Derives an <b>evaluation plan</b> from the paper's specific claims</li>
+        <li>Executes every step and gives a <b>per-claim verdict</b></li>
+      </ul>
+    </div>
+  </div>
+  <div style="margin-top:16px">Possible verdicts:
+    <span class="verdicts">
+      <span class="v" style="background:#16a34a">reproducible</span>
+      <span class="v" style="background:#d97706">partially reproducible</span>
+      <span class="v" style="background:#dc2626">not reproducible</span>
+      <span class="v" style="background:#64748b">inconclusive</span>
+    </span>
+  </div>
+</div></section>
+
+<section id="pipeline"><div class="wrap">
+  <div class="eyebrow">How it works</div>
+  <h2>Focused sub-agents around a reproduction loop</h2>
+  <p class="lead">Three prep sub-agents run concurrently to seed the loop; the main loop executes the
+     artifact; two review sub-agents refine the report and conservatively downgrade overstated verdicts.</p>
+  <div class="pipe">
+    <div class="stage"><div class="n">01</div><h4>Summarize</h4><p>Read the paper; extract approach &amp; key results.</p></div>
+    <div class="stage"><div class="n">02</div><h4>Find repo</h4><p>Locate the artifact from the paper, then search.</p></div>
+    <div class="stage"><div class="n">03</div><h4>Inspect env</h4><p>Read the repo; propose an install/run plan.</p></div>
+    <div class="stage"><div class="n">04</div><h4>Reproduce loop</h4><p>Clone, install, and run the artifact.</p></div>
+    <div class="stage"><div class="n">05</div><h4>Report</h4><p>Adjudicate claims; critique &amp; finalize.</p></div>
+  </div>
+  <div class="subagents">
+    <span class="chip">summarize_paper</span>
+    <span class="chip">find_repository</span>
+    <span class="chip">extract_claims</span>
+    <span class="chip">inspect_env</span>
+    <span class="chip">verify_claim ×N</span>
+    <span class="chip">critique_report</span>
+  </div>
+</div></section>
+
+<section id="dashboard"><div class="wrap">
+  <div class="eyebrow">Web dashboard</div>
+  <h2>A control panel that launches &amp; monitors runs</h2>
+  <p class="lead"><code>dashboard.py</code> is a dependency-free (Python stdlib) local web app — pick a PDF,
+     mode, model, and execution target, click <b>Run</b>, and watch the pipeline live.</p>
+  <div class="dash">
+    <div class="bar"><i></i><i></i><i></i></div>
+    <div class="runcard">
+      <div class="runhead">
+        <div><h4>equinox — decentralized scheduling.pdf</h4>
+          <div class="meta">reproduce · deepseek-v4-flash · local machine</div></div>
+        <span class="badge">running</span>
+      </div>
+      <div class="stg">
+        <div class="s on"><span class="d"></span>Summarize</div><div class="c"></div>
+        <div class="s on"><span class="d"></span>Find repo</div><div class="c"></div>
+        <div class="s on"><span class="d"></span>Inspect env</div><div class="c"></div>
+        <div class="s cur"><span class="d"></span>Reproduce loop</div><div class="c"></div>
+        <div class="s"><span class="d"></span>Report</div>
+      </div>
+      <div class="mrow">
+        <div><b>26</b><span>iterations</span></div>
+        <div><b>141</b><span>tool calls</span></div>
+        <div><b>19</b><span>shell cmds</span></div>
+        <div><b>7m 12s</b><span>elapsed</span></div>
+      </div>
+      <div class="aline"><span class="ld"></span>vm_run_command · source equinox_env/bin/activate &amp;&amp; python scripts/04_run_simulation.py …</div>
+    </div>
+  </div>
+  <p style="color:var(--mut);font-size:14px;margin-top:14px">Live per-run status, a 5-stage tracker, metrics,
+     a log tail, a Stop button (kills the whole process group), and <code>md</code>/<code>json</code>/<code>pdf</code>
+     report links on completion. It reads the same config as the CLI and isolates outputs under
+     <code>repro_workspace/</code>.</p>
+</div></section>
+
+<section id="quickstart"><div class="wrap">
+  <div class="eyebrow">Quick start</div>
+  <h2>Install, configure, run</h2>
+  <div class="two">
+    <div>
+      <p class="lead" style="margin-bottom:10px">Install &amp; set a backend key</p>
+<pre><span class="c"># install</span>
+pip install -r requirements.txt
+
+<span class="c"># pick a backend (auto-detected)</span>
+export ANTHROPIC_API_KEY=sk-ant-...
+<span class="c"># …or GEMINI_API_KEY / OPENAI_API_KEY</span></pre>
+    </div>
+    <div>
+      <p class="lead" style="margin-bottom:10px">Reproduce a paper</p>
+<pre><span class="c"># follow the repo's own instructions</span>
+python repro_cli.py run <span class="f">--pdf</span> paper.pdf <span class="f">--mode</span> reproduce
+
+<span class="c"># also verify each claim</span>
+python repro_cli.py run <span class="f">--pdf</span> paper.pdf <span class="f">--mode</span> reproduce-deep
+
+<span class="c"># or drive it from the browser</span>
+python dashboard.py   <span class="c"># http://127.0.0.1:8765</span></pre>
+    </div>
+  </div>
+  <div class="note" style="margin-top:16px"><b>A URL works too:</b>
+    <code>python repro_cli.py run --pdf https://arxiv.org/pdf/2401.01234.pdf --mode reproduce-deep</code></div>
+</div></section>
+
+<section id="config"><div class="wrap">
+  <div class="eyebrow">Configuration</div>
+  <h2>Any LLM backend · local or remote execution</h2>
+  <p class="lead">Config comes from environment variables (a local <code>.env</code> is auto-loaded) and,
+     optionally, an <code>ae_config.toml</code>; environment variables always win.</p>
+  <div class="tblwrap"><table>
+    <tr><th>Backend</th><th>Trigger</th><th>Default model</th></tr>
+    <tr><td>Gemini</td><td><code>GEMINI_API_KEY</code></td><td><code>gemini-2.5-flash</code></td></tr>
+    <tr><td>OpenAI-compatible</td><td><code>OPENAI_API_KEY</code></td><td><code>gpt-4o</code></td></tr>
+    <tr><td>Anthropic</td><td>otherwise</td><td><code>claude-sonnet-4-6</code></td></tr>
+  </table></div>
+  <div class="note" style="margin-top:16px"><b>OpenAI-compatible endpoints</b> — OpenAI, Azure, vLLM, Ollama,
+    LM Studio, or any Chat-Completions API. Set <code>OPENAI_BASE_URL</code> and <code>OPENAI_MODEL</code> for a
+    non-OpenAI endpoint (otherwise it defaults to <code>api.openai.com</code> + <code>gpt-4o</code>).</div>
+  <p style="color:var(--mut);font-size:14px;margin-top:16px">Execution runs on the <b>local machine</b> by default,
+     guarded by a dangerous-command safety filter and a secret-stripping environment. Point <code>--vm-host</code> at an
+     SSH host — or set <code>VM_*</code> in <code>.env</code> — to isolate execution on a dedicated (e.g. GPU) machine.</p>
+</div></section>
+
+<footer><div class="wrap">
+  Paper-Reproducibility Agent · built on the provider-agnostic <code>agent_core</code> library.<br>
+  Point it at a paper and go.
+</div></footer>
+
+<script>
+(function(){
+  var root=document.documentElement, btn=document.getElementById('tgl');
+  function cur(){return root.getAttribute('data-theme') ||
+    (matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');}
+  btn.addEventListener('click',function(){
+    var next=cur()==='dark'?'light':'dark';
+    root.setAttribute('data-theme',next);
+  });
+})();
+</script>
+</body>
+</html>

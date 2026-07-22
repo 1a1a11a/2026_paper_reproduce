@@ -42,7 +42,8 @@ python repro_cli.py run --pdf paper.pdf --mode reproduce-deep \
 By default the agent executes on the **local machine** (in `--workdir`, `repro_workspace/`
 by default) via subprocess, guarded by a dangerous-command safety filter and a
 secret-stripping environment. Point `--vm-host` at an SSH host to isolate execution on a
-dedicated (e.g. GPU) machine.
+dedicated (e.g. GPU) machine — the SSH target can come from the `--vm-*` flags or from `VM_*`
+in `.env` / `ae_config.toml` (flags win).
 
 ## Two modes
 
@@ -121,7 +122,9 @@ Auto-detected in this priority order (config-file keys count as well):
 | 3 | Anthropic | otherwise (`ANTHROPIC_API_KEY` / `[anthropic]`) | `claude-sonnet-4-6` |
 
 The Gemini backend uses the native `google-genai` SDK and works well with Google AI Studio API
-keys. The OpenAI backend works with OpenAI, Azure OpenAI, vLLM, Ollama, LM Studio, etc.
+keys. The OpenAI backend works with OpenAI, Azure OpenAI, vLLM, Ollama, LM Studio, and any
+other OpenAI-compatible endpoint — set `OPENAI_BASE_URL` and `OPENAI_MODEL` for a non-OpenAI
+endpoint (otherwise it defaults to `api.openai.com` + `gpt-4o`).
 
 If Gemini starts slowing down on a long paper, set `request_interval_seconds` to `2.0`–`5.0`
 and lower `rate_limit_retries` if you prefer to fail fast instead of waiting through repeated
@@ -142,6 +145,7 @@ tools.
 
 ```
 repro_cli.py               CLI entry point (run); resolves the PDF, owns report I/O
+dashboard.py               Web control panel to launch & monitor runs (stdlib only)
 paper_agent/
   agent.py                 ReproAgent — the reproduction loop
   subagents.py             Focused sub-agents: summarize / find-repo / extract-claims / inspect-env
