@@ -8,6 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -70,6 +71,141 @@ def _parse_owner_repo(repo_url: str) -> tuple[str, str]:
     return m.group(1), repo
 
 
+# ---------------------------------------------------------------------------
+# Host routing: GitHub has a rich API; GitLab (incl. self-hosted) has one too;
+# every other host (Bitbucket, Codeberg, Gitee, anonymous.4open.science, cgit,
+# …) has no API wired in — but the repo is still real and cloneable, so we tell
+# the agent to clone it rather than misreport it as "not found".
+# ---------------------------------------------------------------------------
+
+def _host_and_path(repo_url: str) -> tuple[str, str, str]:
+    p = urlparse(repo_url if "//" in repo_url else "https://" + repo_url)
+    return (p.scheme or "https"), p.netloc.lower(), p.path
+
+
+def _is_github_host(host: str) -> bool:
+    return host in ("github.com", "www.github.com")
+
+
+def _is_gitlab_host(host: str) -> bool:
+    # gitlab.com or a self-hosted GitLab (gitlab.example.edu, …).
+    return host in ("gitlab.com", "www.gitlab.com") or host.startswith("gitlab.")
+
+
+def _nonstd_host_note(repo_url: str, host: str) -> dict:
+    return {
+        "host": host,
+        "url": repo_url,
+        "cloneable": True,
+        "note": (
+            f"No metadata API is wired in for '{host}', but this is a real "
+            "repository/artifact URL. Clone it with `git clone <url>` (or download "
+            "the archive with curl/wget for a Zenodo/OSF/Drive link) via "
+            "vm_run_command, then inspect files with vm_read_file / vm_run_command."
+        ),
+    }
+
+
+def _gitlab_get(base: str, path: str, params: dict | None = None, _retries: int = 2):
+    headers = {"Accept": "application/json"}
+    token = os.environ.get("GITLAB_TOKEN", "")
+    if token:
+        headers["PRIVATE-TOKEN"] = token
+    last_error = ""
+    for attempt in range(_retries + 1):
+        try:
+            r = httpx.get(f"{base}{path}", headers=headers, params=params, timeout=15,
+                          follow_redirects=True)
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            return r.json()
+        except httpx.HTTPError as e:  # noqa: PERF203
+            last_error = str(e)
+            if attempt < _retries:
+                time.sleep(1 * (attempt + 1))
+    return {"error": last_error}
+
+
+def _gitlab_project_path(url_path: str) -> str:
+    # Strip GitLab UI suffixes (/-/tree/…), leading/trailing slashes, and .git.
+    path = url_path.split("/-/", 1)[0].strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return path
+
+
+def _fetch_gitlab_repo(scheme: str, host: str, url_path: str,
+                       fetch_readme: bool, max_depth: int) -> dict:
+    base = f"{scheme}://{host}/api/v4"
+    project = _gitlab_project_path(url_path)
+    if not project or "/" not in project:
+        return {"error": f"Cannot parse GitLab project path from URL: {host}{url_path}"}
+    meta = _gitlab_get(base, f"/projects/{quote(project, safe='')}", params={"license": "true"})
+    if meta is None:
+        return {"error": f"Repository not found or inaccessible: {host}/{project}"}
+    if isinstance(meta, dict) and "error" in meta:
+        return meta
+
+    pid = meta.get("id")
+    branch = meta.get("default_branch") or "main"
+    file_tree: list[str] = []
+    tree_error = None
+    tree = _gitlab_get(base, f"/projects/{pid}/repository/tree",
+                       params={"recursive": "true", "per_page": "100", "ref": branch})
+    if isinstance(tree, list):
+        file_tree = sorted(
+            it.get("path", "") for it in tree if it.get("path", "").count("/") < max_depth
+        )
+    elif isinstance(tree, dict) and "error" in tree:
+        tree_error = tree["error"]
+
+    lic = meta.get("license") or {}
+    result: dict = {
+        "full_name": meta.get("path_with_namespace"),
+        "description": meta.get("description"),
+        "private": meta.get("visibility") != "public",
+        "stars": meta.get("star_count"),
+        "forks": meta.get("forks_count"),
+        "default_branch": branch,
+        "last_push": meta.get("last_activity_at"),
+        "license_spdx": lic.get("nickname") or lic.get("key"),
+        "topics": meta.get("topics", []),
+        "homepage": meta.get("web_url"),
+        "open_issues": meta.get("open_issues_count"),
+        "file_tree": file_tree,
+        "host": "gitlab",
+    }
+    if tree_error:
+        result["file_tree_error"] = tree_error
+    if fetch_readme:
+        result["readme"] = "(no README found)"
+        for name in ("README.md", "README.rst", "README", "readme.md", "README.txt"):
+            raw = _gitlab_raw_file(base, pid, name, branch)
+            if raw is not None:
+                result["readme"] = raw[:5000]
+                break
+    return result
+
+
+def _gitlab_raw_file(base: str, pid, file_path: str, branch: str) -> Optional[str]:
+    headers = {}
+    token = os.environ.get("GITLAB_TOKEN", "")
+    if token:
+        headers["PRIVATE-TOKEN"] = token
+    try:
+        r = httpx.get(
+            f"{base}/projects/{pid}/repository/files/{quote(file_path, safe='')}/raw",
+            headers=headers, params={"ref": branch}, timeout=15, follow_redirects=True,
+        )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.text
+    except httpx.HTTPError:
+        return None
+
+
 def _get(path: str, params: dict | None = None, _retries: int = 2) -> dict | list | None:
     cache_key = _cache_key(path, params)
     cached = _CACHE.get(cache_key)
@@ -130,7 +266,18 @@ def fetch_github_repo(
     fetch_readme: bool = True,
     max_depth: int = 2,
 ) -> str:
-    """Return repo metadata, file tree, and README as a JSON string."""
+    """Return repo metadata, file tree, and README as a JSON string.
+
+    Routes by host: GitHub and GitLab (incl. self-hosted) use their APIs; any
+    other host returns a note telling the agent to clone the repo instead.
+    """
+    scheme, host, url_path = _host_and_path(repo_url)
+    if _is_gitlab_host(host):
+        return json.dumps(
+            _fetch_gitlab_repo(scheme, host, url_path, fetch_readme, max_depth), indent=2
+        )
+    if not _is_github_host(host):
+        return json.dumps(_nonstd_host_note(repo_url, host), indent=2)
     try:
         owner, repo = _parse_owner_repo(repo_url)
     except ValueError as e:
@@ -180,7 +327,23 @@ def fetch_github_repo(
 
 
 def fetch_file_content(repo_url: str, file_path: str, max_chars: int = 4000) -> str:
-    """Return the raw text of a specific file in a GitHub repository."""
+    """Return the raw text of a specific file in a GitHub or GitLab repository."""
+    scheme, host, url_path = _host_and_path(repo_url)
+    if _is_gitlab_host(host):
+        base = f"{scheme}://{host}/api/v4"
+        project = _gitlab_project_path(url_path)
+        meta = _gitlab_get(base, f"/projects/{quote(project, safe='')}")
+        if meta is None:
+            return json.dumps({"error": f"Repository not found: {repo_url}"})
+        if isinstance(meta, dict) and "error" in meta:
+            return json.dumps(meta)
+        branch = meta.get("default_branch") or "main"
+        raw = _gitlab_raw_file(base, meta.get("id"), file_path, branch)
+        if raw is None:
+            return json.dumps({"error": f"File not found: {file_path}"})
+        return raw[:max_chars] + (f"\n... (truncated at {max_chars} chars)" if len(raw) > max_chars else "")
+    if not _is_github_host(host):
+        return json.dumps(_nonstd_host_note(repo_url, host))
     try:
         owner, repo = _parse_owner_repo(repo_url)
     except ValueError as e:
@@ -226,7 +389,31 @@ def fetch_file_content(repo_url: str, file_path: str, max_chars: int = 4000) -> 
 
 
 def check_license(repo_url: str) -> str:
-    """Check whether the repo has an OSI-approved license."""
+    """Check whether the repo has an OSI-approved license (GitHub or GitLab)."""
+    scheme, host, url_path = _host_and_path(repo_url)
+    if _is_gitlab_host(host):
+        base = f"{scheme}://{host}/api/v4"
+        project = _gitlab_project_path(url_path)
+        meta = _gitlab_get(base, f"/projects/{quote(project, safe='')}", params={"license": "true"})
+        if meta is None:
+            return json.dumps({"has_license": False, "spdx_id": None, "osi_approved": False,
+                               "note": f"Project not found: {repo_url}"})
+        if isinstance(meta, dict) and "error" in meta:
+            return json.dumps(meta)
+        lic = meta.get("license") or {}
+        spdx = lic.get("nickname") or lic.get("key")
+        if not spdx:
+            return json.dumps({"has_license": False, "spdx_id": None, "osi_approved": False,
+                               "note": "No license reported by the GitLab API."})
+        return json.dumps({
+            "has_license": True, "license_name": lic.get("name"), "spdx_id": spdx,
+            "osi_approved": spdx in _OSI_APPROVED, "license_url": meta.get("web_url"),
+        })
+    if not _is_github_host(host):
+        note = _nonstd_host_note(repo_url, host)
+        note.update({"has_license": None, "osi_approved": None,
+                     "note": "License unknown for this host — " + note["note"]})
+        return json.dumps(note)
     try:
         owner, repo = _parse_owner_repo(repo_url)
     except ValueError as e:

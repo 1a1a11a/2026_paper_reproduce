@@ -104,6 +104,41 @@ def test_scan_links_repairs_space_after_scheme():
     assert scan_paper_for_links(text)["github"] == ["https://github.com/owner/repo"]
 
 
+def test_scan_links_non_github_hosts():
+    text = (
+        "Artifact: https://anonymous.4open.science/r/skysync-1a2b . "
+        "Mirror at https://bitbucket.org/team/proj and https://gitee.com/user/repo . "
+        "Also https://codeberg.org/foo/bar and https://git.sr.ht/~alice/tool . "
+        "Institutional: https://gitlab.mpi-sws.org/group/artifact and data at https://osf.io/ab12cd ."
+    )
+    links = scan_paper_for_links(text)
+    assert links["anon_4open"] == ["https://anonymous.4open.science/r/skysync-1a2b"]
+    assert links["bitbucket"] == ["https://bitbucket.org/team/proj"]
+    assert links["gitee"] == ["https://gitee.com/user/repo"]
+    assert links["codeberg"] == ["https://codeberg.org/foo/bar"]
+    assert links["sourcehut"] == ["https://git.sr.ht/~alice/tool"]
+    assert links["self_hosted_git"] == ["https://gitlab.mpi-sws.org/group/artifact"]
+    assert links["osf"] == ["https://osf.io/ab12cd"]
+
+
+def test_scan_links_self_hosted_excludes_dotcom_and_sourcehut():
+    # gitlab.com and git.sr.ht have their own kinds, not self_hosted_git.
+    links = scan_paper_for_links(
+        "a https://gitlab.com/foo/bar b https://git.sr.ht/~x/y c"
+    )
+    assert links["gitlab"] == ["https://gitlab.com/foo/bar"]
+    assert links["sourcehut"] == ["https://git.sr.ht/~x/y"]
+    assert links["self_hosted_git"] == []
+
+
+def test_scan_links_wrapped_non_github_host():
+    # The de-wrap fix must help non-GitHub hosts too (line-wrapped 4open URL).
+    text = "Anonymized code: https://anonymous.4open.science/\nr/tool-9x8y for review."
+    assert scan_paper_for_links(text)["anon_4open"] == [
+        "https://anonymous.4open.science/r/tool-9x8y"
+    ]
+
+
 def test_guess_title_skips_noise():
     text = "arXiv:2401.01234\n\nA Real Paper Title Here\nauthors\n"
     assert guess_title(text) == "A Real Paper Title Here"
@@ -116,6 +151,78 @@ def test_guess_title_fallback_on_empty():
 def test_guess_title_skips_venue_banner():
     text = "Under submission to MLSys 2026\nFastMatMul: A Faster Kernel\nJane, John"
     assert guess_title(text) == "FastMatMul: A Faster Kernel"
+
+
+# -- repo inspection across hosts (github / gitlab / other) -----------------
+
+def test_fetch_repo_non_github_host_returns_clone_note():
+    from agent_core.tools import github
+    out = json.loads(github.fetch_github_repo("https://bitbucket.org/team/proj"))
+    assert out["cloneable"] is True
+    assert out["host"] == "bitbucket.org"
+    assert "git clone" in out["note"]
+
+
+def test_check_license_non_github_host_note():
+    from agent_core.tools import github
+    out = json.loads(github.check_license("https://codeberg.org/foo/bar"))
+    assert out["osi_approved"] is None
+    assert "clone" in out["note"]
+
+
+def test_fetch_gitlab_repo(monkeypatch):
+    from agent_core.tools import github
+
+    def fake_get(url, headers=None, params=None, timeout=None, follow_redirects=None):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        if "/repository/tree" in url:
+            resp.json.return_value = [
+                {"path": "README.md", "type": "blob"},
+                {"path": "src/main.py", "type": "blob"},
+            ]
+        elif "/repository/files/" in url:
+            if "README.md" in url:
+                resp.text = "# Project\nRun it."
+            else:
+                resp.status_code = 404
+        elif "/api/v4/projects/" in url:
+            resp.json.return_value = {
+                "id": 7, "path_with_namespace": "group/proj", "default_branch": "main",
+                "visibility": "public", "star_count": 5, "forks_count": 1,
+                "description": "d", "license": {"key": "mit", "name": "MIT License", "nickname": "MIT"},
+                "web_url": "https://gitlab.com/group/proj", "topics": [],
+                "open_issues_count": 0, "last_activity_at": "2025-01-01T00:00:00Z",
+            }
+        return resp
+
+    monkeypatch.setattr(github.httpx, "get", fake_get)
+    out = json.loads(github.fetch_github_repo("https://gitlab.com/group/proj"))
+    assert out["host"] == "gitlab"
+    assert out["full_name"] == "group/proj"
+    assert out["license_spdx"] == "MIT"
+    assert "README.md" in out["file_tree"] and "src/main.py" in out["file_tree"]
+    assert "Run it." in out["readme"]
+
+
+def test_fetch_gitlab_self_hosted_host_is_routed(monkeypatch):
+    from agent_core.tools import github
+    seen = {}
+
+    def fake_get(url, headers=None, params=None, timeout=None, follow_redirects=None):
+        seen["url"] = url
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        resp.json.return_value = {"id": 1, "path_with_namespace": "g/p", "default_branch": "main",
+                                  "visibility": "public", "license": {}}
+        resp.text = ""
+        return resp
+
+    monkeypatch.setattr(github.httpx, "get", fake_get)
+    github.fetch_github_repo("https://gitlab.mpi-sws.org/g/p", fetch_readme=False)
+    assert "gitlab.mpi-sws.org/api/v4/projects/" in seen["url"]
 
 
 # -- web_search / github search (mock httpx) --------------------------------

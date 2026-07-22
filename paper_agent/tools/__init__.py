@@ -89,13 +89,15 @@ REPRO_TOOL_DEFINITIONS = [
     {
         "name": "fetch_github_repo",
         "description": (
-            "Fetch metadata and file tree for a GitHub repository: README, directory structure, "
-            "license SPDX id, last commit date, and star count."
+            "Fetch metadata and file tree for a GitHub or GitLab (incl. self-hosted) repository: "
+            "README, directory structure, license, last activity, and stars. For any other host "
+            "(Bitbucket, Codeberg, Gitee, anonymous.4open.science, …) it returns a note telling "
+            "you to clone the repo with git via vm_run_command instead."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "repo_url": {"type": "string", "description": "Full GitHub URL, e.g. https://github.com/owner/repo"},
+                "repo_url": {"type": "string", "description": "Full repo URL (GitHub or GitLab), e.g. https://github.com/owner/repo"},
                 "fetch_readme": {"type": "boolean", "description": "Include README content (default true)."},
                 "max_depth": {"type": "integer", "description": "Directory tree depth (default 2)."},
             },
@@ -120,7 +122,10 @@ REPRO_TOOL_DEFINITIONS = [
     },
     {
         "name": "check_license",
-        "description": "Check whether a repository has an OSI-approved open-source license.",
+        "description": (
+            "Check whether a GitHub or GitLab repository has an OSI-approved open-source license. "
+            "For other hosts, returns a note to clone and read the LICENSE file."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"repo_url": {"type": "string"}},
