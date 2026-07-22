@@ -123,6 +123,35 @@ def test_vm_connect_without_context_requires_host():
     assert "configured review VM" in data["error"]
 
 
+def test_vm_connect_expands_tilde_in_key_path():
+    # paramiko does not expand '~' / env vars; an unexpanded key path fails with
+    # FileNotFoundError and the run silently falls back to local. Expand it.
+    import os
+
+    mock_ssh = _make_mock_ssh()
+    with patch("agent_core.tools.vm.paramiko.SSHClient", return_value=mock_ssh):
+        VMExecutor().connect("10.0.0.5", "ubuntu", "~/.ssh/id_rsa")
+    key = mock_ssh.connect.call_args.kwargs["key_filename"]
+    assert key == os.path.expanduser("~/.ssh/id_rsa")
+    assert "~" not in key
+
+
+def test_vm_connect_refuses_local_when_remote_is_configured():
+    # If the run is configured for a remote VM, an explicit local connect would
+    # run untrusted artifact code on the reviewer's machine — refuse it.
+    ex = VMExecutor(VMContext(host="gpu.example.edu", user="u", key_path="/k"))
+    data = json.loads(ex.connect("local", "local"))
+    assert "error" in data
+    assert "refusing to run locally" in data["error"]
+    assert ex._local_mode is False  # did not silently downgrade
+
+
+def test_vm_connect_local_allowed_when_no_remote_configured():
+    # An intentional local run (no remote configured) is still allowed.
+    data = json.loads(VMExecutor().connect("local", "local"))
+    assert data.get("mode") == "local"
+
+
 # ---------------------------------------------------------------------------
 # run_command (SSH)
 # ---------------------------------------------------------------------------

@@ -350,6 +350,25 @@ class VMExecutor:
 
         # ---- LOCAL MODE ----
         if host.lower() in _LOCAL_HOST_ALIASES:
+            # Refuse to silently downgrade to local when a *remote* VM is the
+            # configured target for this run. This is what masked the tilde bug:
+            # SSH failed, the model called vm_connect(host="local"), and the
+            # untrusted artifact ran on the reviewer's machine — defeating the
+            # VM's isolation. An intentional local run sets the configured host
+            # to "local" (via --vm-host local / no VM configured), which is
+            # allowed below.
+            configured_host = str((self._default_vm_context or {}).get("host", "")).lower()
+            if configured_host and configured_host not in _LOCAL_HOST_ALIASES:
+                return json.dumps(
+                    {
+                        "error": (
+                            f"refusing to run locally: this run is configured to use remote VM "
+                            f"'{configured_host}'. Call vm_connect() with no arguments to reach it, "
+                            f"or report a blocker — do not fall back to the local machine."
+                        ),
+                        "connection_source": connection_source,
+                    }
+                )
             self.close()  # tear down any previous SSH connection
             self._local_mode = True
             self._step_budget = step_budget
@@ -402,7 +421,13 @@ class VMExecutor:
         if password:
             connect_kwargs["password"] = password
         elif key_path:
-            connect_kwargs["key_filename"] = key_path
+            # paramiko does NOT expand "~" or env vars in key_filename, so a
+            # configured VM_KEY_PATH=~/.ssh/id_rsa fails with FileNotFoundError
+            # ("No such file or directory: '~/.ssh/id_rsa'"). The connect then
+            # errors and the agent silently falls back to local execution — the
+            # run looks remote (the banner prints the configured host) but the
+            # artifact actually runs on the reviewer's machine. Expand here.
+            connect_kwargs["key_filename"] = os.path.expanduser(os.path.expandvars(key_path))
 
         try:
             client.connect(**connect_kwargs)
