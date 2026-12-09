@@ -32,10 +32,14 @@ except ImportError:
 _DANGEROUS_PATTERNS = [
     # rm whose target is the filesystem root ("/" or "/*"), any flag order
     re.compile(r"\brm\b[^|;&\n]*\s/(?:\s|\*|;|&|\||#|$)"),
-    # rm whose target is the home directory itself ("~", "~/", "~/*", "$HOME", "${HOME}"),
-    # quoted or not — scoped paths under it (~/repro_workspace/build) stay allowed
+    # rm whose target is the home directory itself or everything in it: "~", "~/",
+    # "~//", "~/*", "~/.*", "~/{*,.*}", "~/..", "~/../$USER", "$HOME", "${HOME}",
+    # "${HOME:?}"/*, quoted or not. Scoped paths under it
+    # (~/repro_workspace/build) stay allowed.
     re.compile(
-        r"\brm\b[^|;&\n]*\s[\"']?(?:~|\$HOME|\$\{HOME\})[\"']?/?\*?[\"']?(?=\s|;|&|\||#|$)"
+        r"\brm\b[^|;&\n]*\s[\"']?(?:~|\$HOME\b|\$\{HOME(?:[:?+=-][^}]*)?\})[\"']?"
+        r"(?:/+[\"']?(?:\.\.?|\*|\.\*|\{[^}\s]*\}|\$\{?(?:USER|LOGNAME)\}?|\$\(whoami\))?[\"']?)*"
+        r"(?=\s|;|&|\||#|$)"
     ),
     re.compile(r"\bmkfs\b"),                            # format filesystem
     re.compile(r"\bdd\s+[^|;&\n]*of=/dev/"),            # overwrite block device

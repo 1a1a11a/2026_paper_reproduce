@@ -16,6 +16,7 @@ import pytest
 
 from agent_core.llm.transcript import LLMResponse, ToolCall
 from paper_agent.parsing import (
+    clean_repo_url,
     extract_report_json,
     extract_tagged_json,
     load_report_payload,
@@ -145,6 +146,10 @@ def test_report_candidates_are_recognized(text):
     ("artifact not runnable, not reproducible", "not_reproducible"),
     ("partially reproducible; remaining experiments pending", "partially_reproducible"),
     ("reproduction successful", "reproducible"),
+    # "no" inside an agreeing qualifier is not a negative outcome.
+    ("Reproducible (no major deviations)", "reproducible"),
+    ("reproduced with no issues", "reproducible"),
+    ("reproducibility not verified", "inconclusive"),
 ])
 def test_normalize_verdict(raw, expected):
     assert normalize_verdict(raw) == expected
@@ -159,7 +164,12 @@ def test_normalize_verdict(raw, expected):
     ("refuted", "not_reproduced"),
     ("contradicted", "not_reproduced"),
     ("does not hold", "not_reproduced"),
-    ("not verified", "not_reproduced"),
+    # Not verified is an open outcome, like "unverified" (it used to be negative).
+    ("not verified", "not_attempted"),
+    ("not confirmed", "not_attempted"),
+    ("could not be verified", "not_attempted"),
+    ("reproduced (no significant difference)", "reproduced"),
+    ("reproduced, but numbers do not match", "not_reproduced"),
     ("not tested", "not_attempted"),
     ("blocked", "not_attempted"),
     ("inconclusive", "not_attempted"),
@@ -351,3 +361,17 @@ def test_critique_suggested_verdict_is_normalized(suggested, expected):
     backend = _Backend([_text(f"<critique>{json.dumps(block)}</critique>")])
     out = critique_report(backend, MagicMock(), report_json="{}")
     assert out["suggested_verdict"] == expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Not found; the only candidate (https://github.com/foo/bar) does not match the paper", None),
+    ("none (searched github.com/search?q=fastmatmul)", None),
+    ("Could not find an official repo; closest: https://github.com/x/y", None),
+    ("https://github.com/search?q=fastmatmul", None),
+    ("github.com/topics/matmul", None),
+    ("https://github.com/foo/bar (no license file)", "https://github.com/foo/bar"),
+    ("Stated in paper: github.com/foo/bar", "https://github.com/foo/bar"),
+    ("[repo](https://github.com/foo/bar).", "https://github.com/foo/bar"),
+])
+def test_clean_repo_url_does_not_return_a_rejected_or_non_repo_url(text, expected):
+    assert clean_repo_url(text) == expected

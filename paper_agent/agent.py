@@ -224,34 +224,45 @@ def _evidence_digest(
     """
     items = _evidence_items(report, tool_trace)
     kept = items[-max_entries:]
-    dropped = len(items) - len(kept)
 
+    # The one-line trace may use at most ~40% of the budget (newest lines win),
+    # so a long run still leaves room for the outputs that carry the results.
+    shown: list[str] = []
+    trace_budget = max_chars * 2 // 5
+    for header, _ in reversed(kept):
+        if len(header) + 1 > trace_budget:
+            break
+        shown.append(header)
+        trace_budget -= len(header) + 1
+    shown.reverse()
     trace: list[str] = []
-    if dropped > 0:
+    if len(items) > len(shown):
         trace.append(
-            f"[... {dropped} earlier step(s) omitted; showing the {len(kept)} most recent ...]"
+            f"[... {len(items) - len(shown)} earlier step(s) omitted; showing the "
+            f"{len(shown)} most recent ...]"
         )
-    trace += [header for header, _ in kept]
-    trace_text = "\n".join(trace)
+    trace += shown
 
+    head = "Commands executed and files read (oldest first):"
+    out_head = "Output of the most recent steps (newest first):"
+    text = "\n".join([head, *trace])
     # Newest first: the final benchmark commands hold the measured values the
     # adjudicator needs, so they must survive the char budget ahead of setup.
     outputs: list[str] = []
-    budget = max_chars - len(trace_text)
+    budget = max_chars - len(text) - len(out_head) - 3  # "\n\n" + heading + "\n"
     for header, out in reversed(kept):
         if budget <= 0:
             break
         out = out.strip().replace("\n", " ")
         if not out:
             continue
-        block = f"{header} -> {_head_tail(out, 1500)}"
-        outputs.append(block[:budget])
+        block = f"{header} -> {_head_tail(out, 1500)}"[:budget]
+        outputs.append(block)
         budget -= len(block) + 1
 
-    parts = ["Commands executed and files read (oldest first):", trace_text]
     if outputs:
-        parts += ["", "Output of the most recent steps (newest first):", "\n".join(outputs)]
-    return "\n".join(parts)
+        text += "\n\n" + out_head + "\n" + "\n".join(outputs)
+    return text
 
 
 def _claim_key(text: str) -> str:
@@ -263,24 +274,60 @@ _CLAIM_STOPWORDS = {
     "a", "an", "the", "on", "of", "over", "in", "for", "to", "and", "or", "with", "by", "at",
     "vs", "versus", "than", "is", "are", "be", "its", "their", "our", "we", "that", "this",
     "from", "as", "it", "achieves", "achieve", "achieving", "compared",
-    # Verbs that restate a claim rather than scope it ("FastMatMul delivers ...").
+    # Words that restate a claim rather than scope it ("our method delivers ...").
     "shows", "show", "demonstrates", "demonstrate", "yields", "yield", "delivers", "deliver",
     "provides", "provide", "obtains", "obtain", "reaches", "reach", "attains", "attain",
+    "method", "approach", "technique", "proposed",
 }
-_CLAIM_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_BARE_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
 def _claim_token(token: str) -> str:
     token = token.strip(".")
+    # "speed-up" is "speedup"; "imagenet-21k" and "top-1" keep their hyphen.
+    token = re.sub(r"(?<=[a-z])-(?=[a-z])", "", token)
     # Plural and singular are the same claim ("8 GPUs" / "8 GPU").
     if len(token) > 3 and token.endswith("s") and not token.endswith("ss") and token[-2].isalpha():
         token = token[:-1]
     return token
 
 
+def _claim_words(text: str) -> list[str]:
+    words: list[str] = []
+    for raw in re.findall(r"[a-z0-9][a-z0-9.%+-]*", (text or "").lower()):
+        raw = raw.strip(".")
+        if not raw or raw in _CLAIM_STOPWORDS:  # before the plural rule: "this", "reaches"
+            continue
+        word = _claim_token(raw)
+        if word and word not in _CLAIM_STOPWORDS:
+            words.append(word)
+    return words
+
+
 def _claim_tokens(text: str) -> set[str]:
-    tokens = {_claim_token(t) for t in re.findall(r"[a-z0-9][a-z0-9.%+-]*", (text or "").lower())}
-    return tokens - _CLAIM_STOPWORDS - {""}
+    return set(_claim_words(text))
+
+
+def _claim_quantities(text: str, context: frozenset[str] = frozenset()) -> set[str]:
+    """Numbers with their units ("2 hour", "8 gpu", "2.5x", "70%").
+
+    Binding a number to its unit keeps "2 hours on 8 GPUs" apart from "8 hours
+    on 2 GPUs". A bare number right after a title word is part of a name
+    ("Llama 2"), not a quantity.
+    """
+    words = _claim_words(text)
+    quantities: set[str] = set()
+    for i, word in enumerate(words):
+        if not word[0].isdigit():
+            continue
+        if not _BARE_NUMBER_RE.fullmatch(word):
+            quantities.add(word)  # carries its unit: "2.5x", "70%", "1024x1024"
+            continue
+        if i and words[i - 1] in context:
+            continue
+        unit = words[i + 1] if i + 1 < len(words) and not words[i + 1][0].isdigit() else ""
+        quantities.add(f"{word} {unit}".strip())
+    return quantities
 
 
 def _title_tokens(title: str) -> frozenset[str]:
@@ -290,10 +337,6 @@ def _title_tokens(title: str) -> frozenset[str]:
     return frozenset(_claim_tokens(title))
 
 
-def _claim_numbers(text: str) -> set[float]:
-    return {float(n) for n in _CLAIM_NUMBER_RE.findall(text or "")}
-
-
 def _claims_match(a: str, b: str, context: frozenset[str] = frozenset()) -> bool:
     """Whether two claim texts state the same claim (paraphrase-tolerant).
 
@@ -301,35 +344,26 @@ def _claims_match(a: str, b: str, context: frozenset[str] = frozenset()) -> bool
     speedup over NumPy on 1024x1024" vs the extracted "2.5x speedup over NumPy on
     1024x1024 matmul"), so exact text matching lost its verdicts. Deliberately
     conservative, since a wrong match drops a claim or attaches a verdict to the
-    wrong one while a missed match only lists a claim twice: numbers must agree
-    (one set contained in the other), and every word of EACH claim must appear in
-    the other, allowing for compounds ("matmul" inside "fastmatmul") and for
-    ``context`` words (the paper's title, i.e. its method's name). A word only one
-    claim has is extra scope: "2x speedup on GPU" is not "2x speedup on CPU and
-    GPU". Very short claims must have the same words.
+    wrong one while a missed match only lists a claim twice: the quantities must
+    be the same (numbers with their units), and so must the remaining words,
+    ignoring stopwords, plurals, restating verbs and ``context`` (the words of
+    the paper's title, i.e. its method's name, including parts of it: "matmul"
+    in "FastMatMul"). A word only one claim has is extra scope: "2x speedup on
+    GPU" is not "2x speedup on CPU and GPU", and GLUE is not SuperGLUE.
     """
     if _claim_key(a) == _claim_key(b):
         return True
-    nums_a, nums_b = _claim_numbers(a), _claim_numbers(b)
-    if not (nums_a <= nums_b or nums_b <= nums_a):
+    if _claim_quantities(a, context) != _claim_quantities(b, context):
         return False
-    tokens_a, tokens_b = _claim_tokens(a), _claim_tokens(b)
-    core_a, core_b = tokens_a - context, tokens_b - context
-    if not core_a or not core_b:
-        return False
-    short, long = sorted((core_a, core_b), key=len)
-    if len(short) < 3:
-        return short == long
 
-    def _absorbed(token: str, others: set[str]) -> bool:
-        return token in others or any(
-            len(token) >= 4 and len(other) >= 4 and (token in other or other in token)
-            for other in others
+    def _named(token: str) -> bool:
+        return token in context or (
+            len(token) >= 4 and any(len(word) > len(token) and token in word for word in context)
         )
 
-    return all(_absorbed(t, tokens_b | context) for t in core_a) and all(
-        _absorbed(t, tokens_a | context) for t in core_b
-    )
+    core_a = {t for t in _claim_tokens(a) if not _named(t)}
+    core_b = {t for t in _claim_tokens(b) if not _named(t)}
+    return bool(core_a) and core_a == core_b
 
 
 def _cap_verdict_to_claims(report: ReproReport) -> Optional[str]:
@@ -1108,7 +1142,20 @@ class ReproAgent:
         # adjudicated as a claim of its own instead of being silently dropped.
         priors: list[Optional[ClaimVerdict]] = [None] * len(claims)
         context = _title_tokens(report.paper.title)
+        # Exact restatements are assigned first, so a paraphrase match cannot
+        # take a claim that another verdict names word for word.
+        unmatched: list[ClaimVerdict] = []
         for verdict in report.claim_verdicts:
+            index = next(
+                (i for i, claim in enumerate(claims)
+                 if priors[i] is None and _claim_key(claim) == _claim_key(verdict.claim)),
+                None,
+            )
+            if index is None:
+                unmatched.append(verdict)
+            else:
+                priors[index] = verdict
+        for verdict in unmatched:
             index = next(
                 (i for i, claim in enumerate(claims)
                  if priors[i] is None and _claims_match(claim, verdict.claim, context)),

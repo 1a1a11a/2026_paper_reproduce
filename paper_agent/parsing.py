@@ -358,15 +358,31 @@ _UNTESTED_WORDS = {
     "indeterminate",
 }
 _UNTESTED_RE = re.compile(
-    r"not_(?:tested|run|attempted|evaluated|checked|executed|assessed|examined|applicable)"
-    r"|(?:could|can)_?not_(?:verify|test|run|check|evaluate|reproduce)|unable|n_a$"
+    r"not_(?:tested|run|attempted|evaluated|checked|executed|assessed|examined|applicable"
+    r"|verified|confirmed|validated)"
+    r"|(?:could|can)_?not_(?:be_)?(?:verif(?:y|ied)|test(?:ed)?|run|check(?:ed)?|evaluated?"
+    r"|reproduce)(?=_|$)|unable|n_a$"
 )
+# "No significant difference" / "with no major deviations" agree with the paper:
+# the "no" in them is not a negative outcome.
+_BENIGN_NEGATION_RE = re.compile(
+    r"(?:^|_)(?:with_)?(?:no|not|without)_(?:any_)?"
+    r"(?:(?:statistically_)?significant(?:ly)?_|major_|notable_|meaningful_|material_"
+    r"|substantial_|large_|obvious_)?"
+    r"(?:difference|different|deviation|discrepanc(?:y|ie)|issue|error|problem|regression"
+    r"|degradation)s?(?=_|$)"
+)
+
+
+def _outcome_slug(value: Any) -> str:
+    """Slug of a free-text outcome with agreeing negations removed."""
+    return re.sub(r"_+", "_", _BENIGN_NEGATION_RE.sub("_", _slug(value))).strip("_")
 # Open outcomes for an overall verdict ("reproduction not attempted", "not yet
 # known"). Unlike for a claim, "could not reproduce" is a negative outcome here,
 # not an open one, so it is not listed.
 _UNRESOLVED_VERDICT_RE = re.compile(
     r"(?:^|_)not_(?:yet|tested|run|attempted|evaluated|checked|executed|assessed|examined"
-    r"|applicable|determined|known|clear|completed|finished)(?=_|$)"
+    r"|applicable|determined|known|clear|completed|finished|verified|confirmed|validated)(?=_|$)"
     r"|(?:^|_)(?:could|can)_?not_(?:verify|test|run|check|evaluate|determine|assess)(?=_|$)"
     r"|^n_a$"
 )
@@ -376,7 +392,7 @@ _QUALIFIER_WORDS = {"with", "except", "but", "caveat", "caveats", "deviations", 
 
 def normalize_verdict(value: Any) -> str:
     """Map a free-text overall verdict onto the four report verdicts."""
-    slug = _slug(value)
+    slug = _outcome_slug(value)
     if slug in _VERDICTS:
         return slug
     if slug in _VERDICT_ALIASES:
@@ -410,7 +426,7 @@ def normalize_claim_status(value: Any, default: Optional[str] = "not_attempted")
     ``default`` is returned for empty or unrecognizable text; pass ``None`` to
     tell "unreadable" apart from a real verdict.
     """
-    slug = _slug(value)
+    slug = _outcome_slug(value)
     if not slug:
         return default
     if slug in _CLAIM_STATUSES:
@@ -461,21 +477,43 @@ _URL_RE = re.compile(
 )
 
 
+# Text before a URL that says the URL is not the answer ("Not found; the only
+# candidate (https://...) does not match", "none (searched github.com/search?...)").
+_NO_REPO_RE = re.compile(
+    r"\b(?:not\s+found|none|n/a|unknown|unavailable|missing"
+    r"|no\s+(?:public\s+|official\s+|open[- ]source\s+)?(?:repo|repository|code|link|url|artifact)"
+    r"|not\s+(?:available|released|public|provided|located)"
+    r"|(?:could\s*not|couldn'?t|unable\s+to)\s+(?:find|locate|identify))\b",
+    re.IGNORECASE,
+)
+# github.com/<first segment>/... pages that are not repositories.
+_GITHUB_NON_REPO = {
+    "search", "topics", "explore", "marketplace", "features", "settings", "login", "about",
+    "pricing", "collections", "trending", "sponsors", "orgs", "apps", "notifications", "issues",
+    "pulls", "new", "organizations", "codespaces", "security", "enterprise", "join",
+}
+
+
 def clean_repo_url(value: Any) -> Optional[str]:
     """Return the repository URL in ``value``, or None for "not found"-style text.
 
     Accepts bare ``github.com/o/r`` (adds https://) and strips wrapping
-    brackets/quotes and trailing punctuation.
+    brackets/quotes and trailing punctuation. A URL that the text before it
+    rejects ("not found; the only candidate ...") or a GitHub page that is not a
+    repository (a search, a topic) is not a repository URL.
     """
     text = coerce_text(value).strip().strip("<>()[]{}\"'` ")
     if not text:
         return None
     match = _URL_RE.search(text)
-    if not match:
+    if not match or _NO_REPO_RE.search(text[: match.start()]):
         return None
     url = match.group(0).rstrip(".,;:!?)]}>\"'`")
     if not url.lower().startswith(("http://", "https://", "git@")):
         url = "https://" + url
+    github = re.match(r"https?://(?:www\.)?github\.com/([^/?#]*)", url, re.IGNORECASE)
+    if github and (not github.group(1) or github.group(1).lower() in _GITHUB_NON_REPO):
+        return None
     return url
 
 

@@ -21,6 +21,8 @@ import threading
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import paper_agent.agent as agent_module
 from agent_core.checkpoint import Checkpoint, load_checkpoint, save_checkpoint
 from agent_core.llm.transcript import LLMResponse, ToolCall, Turn
@@ -454,9 +456,12 @@ def test_cap_verdict_rules():
     assert empty.overall_verdict == "reproducible"
 
 
+FASTMATMUL = "FastMatMul: A Faster Matrix Multiplication Kernel"
+
+
 def test_claims_match_requires_same_numbers_and_strong_overlap():
     assert _claims_match("FastMatMul achieves a 2.5x speedup over NumPy on 1024x1024",
-                         "2.5x speedup over NumPy on 1024x1024 matmul")
+                         "2.5x speedup over NumPy on 1024x1024 matmul", _title_tokens(FASTMATMUL))
     assert _claims_match("2x Speedup on A100.", "2x speedup on a100")
     assert not _claims_match("2.5x speedup over NumPy on 1024x1024",
                              "1.8x speedup over NumPy on 4096x4096")
@@ -474,6 +479,7 @@ def test_verify_claims_matches_paraphrased_prior():
 
     agent = ReproAgent(NoVerdict())
     report = _report(
+        paper=PaperInfo(title=FASTMATMUL),
         paper_claims=["2.5x speedup over NumPy on 1024x1024 matmul"],
         claim_verdicts=[ClaimVerdict(claim="FastMatMul achieves a 2.5x speedup over NumPy on 1024x1024",
                                      status="reproduced", confidence="high", evidence=["2.4x"])],
@@ -524,6 +530,65 @@ def test_claims_match_keeps_claims_with_extra_scope_apart():
     assert _claims_match("2x speedup on 8 GPUs", "2x speedup on 8 GPU")
     assert not _claims_match("FastMatMul delivers a 2.1x speedup over the baseline",
                              "2.1x speedup over the baseline")  # no title: name unknown
+
+
+@pytest.mark.parametrize("a, b", [
+    ("Model X outperforms BERT on GLUE", "Model X outperforms BERT on SuperGLUE"),
+    ("90% accuracy on MNIST", "90% accuracy on Fashion-MNIST"),
+    ("85% top-1 accuracy on ImageNet", "85% top-1 accuracy on ImageNet-21k"),
+    ("2x faster training on 8 GPUs", "2x faster pretraining on 8 GPUs"),
+    ("Training takes 2 hours on 8 GPUs", "Training takes 8 hours on 2 GPUs"),
+])
+def test_claims_match_rejects_compounds_and_swapped_numbers(a, b):
+    assert not _claims_match(a, b)
+
+
+@pytest.mark.parametrize("a, b, title", [
+    ("on 8 GPUs, a 2x speed-up", "2x speedup on 8 GPUs", ""),
+    ("This method reaches a 2x speedup", "2x speedup", ""),
+    ("Llama 2 reaches 70% on MMLU", "70% on MMLU", "Llama 2: Open Foundation and Fine-Tuned Chat Models"),
+])
+def test_claims_match_tolerates_wording(a, b, title):
+    assert _claims_match(a, b, _title_tokens(title))
+
+
+def test_verify_claims_assigns_exact_restatements_before_paraphrases():
+    class NoVerdict:
+        name = "fake"
+        model = "m"
+
+        def generate(self, **kwargs):
+            return _text("no verdict")
+
+    report = _report(
+        paper=PaperInfo(title=FASTMATMUL),
+        paper_claims=["FastMatMul: 2x speedup on 8 GPUs", "2x speedup on 8 GPUs"],
+        claim_verdicts=[
+            ClaimVerdict(claim="2x speedup on 8 GPUs", status="not_reproduced"),
+            ClaimVerdict(claim="FastMatMul: 2x speedup on 8 GPUs", status="reproduced"),
+        ],
+    )
+    ReproAgent(NoVerdict())._verify_claims(MagicMock(), report, [])
+    # The first verdict paraphrase-matches the first claim, but names the second exactly.
+    assert {v.claim: v.status for v in report.claim_verdicts} == {
+        "FastMatMul: 2x speedup on 8 GPUs": "reproduced",
+        "2x speedup on 8 GPUs": "not_reproduced",
+    }
+
+
+def test_digest_keeps_outputs_and_its_budget_on_a_long_run():
+    trace = []
+    for i in range(110):
+        cmd = (f"cd artifact && python scripts/run_experiment.py --config configs/exp_{i:03d}.yaml "
+               f"--seed {i} --out results/{i}")
+        out = "MEASURED 2.07x speedup" if i == 109 else f"step {i} ok"
+        trace.append({"tool": "vm_run_command", "input": {"command": cmd}, "output": json.dumps(
+            {"command": cmd, "exit_code": 0, "stdout": out, "stderr": "", "step_number": i + 1})})
+    digest = _evidence_digest(_report(), trace, max_chars=10000)
+    # The one-line trace of 110 commands no longer crowds out every output.
+    assert "MEASURED 2.07x" in digest
+    assert "earlier step(s) omitted" in digest
+    assert len(digest) <= 10000
 
 
 def test_merge_prep_keeps_a_broader_extracted_claim():

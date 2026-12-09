@@ -280,6 +280,12 @@ def test_sftp_paths_strip_tilde_and_resolve_relative():
     'rm -rf "$HOME"',
     "rm -rf ${HOME}/",
     "cd /tmp && sudo rm -fr ~ ",
+    "rm -rf ~//",
+    "rm -rf ~/.*",
+    'rm -rf "${HOME:?}"/*',
+    "rm -rf ~/{*,.*}",
+    "rm -rf ~/..",
+    "rm -rf ~/../$USER",
 ])
 def test_home_directory_deletion_is_blocked(command):
     ex = _local()
@@ -292,6 +298,9 @@ def test_home_directory_deletion_is_blocked(command):
     "rm -rf $HOME/repro_workspace/tmp",
     "rm -rf ./build",
     "echo ~",
+    "rm -rf ~/.cache/torch",
+    "rm -rf ${HOME}/work/tmp",
+    "rm -rf $HOMEDIR",
 ])
 def test_scoped_deletions_under_home_are_allowed(command):
     for pattern in vm_module._DANGEROUS_PATTERNS:
