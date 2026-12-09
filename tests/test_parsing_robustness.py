@@ -133,6 +133,18 @@ def test_report_candidates_are_recognized(text):
     ("fully reproduced", "reproducible"),
     ("unclear", "inconclusive"),
     (None, "inconclusive"),
+    # Mentioning reproduction is not claiming it: open outcomes stay inconclusive.
+    ("reproducibility unknown", "inconclusive"),
+    ("inconclusive - reproduction blocked", "inconclusive"),
+    ("reproduction pending", "inconclusive"),
+    ("replication unclear", "inconclusive"),
+    ("reproduction in progress", "inconclusive"),
+    ("reproduction not attempted", "inconclusive"),
+    ("reproducibility: high", "inconclusive"),
+    ("could not reproduce", "not_reproducible"),
+    ("artifact not runnable, not reproducible", "not_reproducible"),
+    ("partially reproducible; remaining experiments pending", "partially_reproducible"),
+    ("reproduction successful", "reproducible"),
 ])
 def test_normalize_verdict(raw, expected):
     assert normalize_verdict(raw) == expected
@@ -152,6 +164,8 @@ def test_normalize_verdict(raw, expected):
     ("blocked", "not_attempted"),
     ("inconclusive", "not_attempted"),
     ("Reproduced.", "reproduced"),
+    ("not fully reproduced", "partially_reproduced"),
+    ("reproduction in progress", "not_attempted"),
 ])
 def test_normalize_claim_status(raw, expected):
     assert normalize_claim_status(raw) == expected

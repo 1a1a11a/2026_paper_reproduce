@@ -354,10 +354,21 @@ _POSITIVE_WORDS = {
 _UNTESTED_WORDS = {
     "blocked", "skipped", "untested", "unverified", "unconfirmed", "unverifiable", "pending",
     "inconclusive", "unknown", "unclear", "undetermined", "na", "deferred", "todo",
+    "incomplete", "ongoing", "progress", "tbd", "undecided", "uncertain", "unresolved",
+    "indeterminate",
 }
 _UNTESTED_RE = re.compile(
     r"not_(?:tested|run|attempted|evaluated|checked|executed|assessed|examined|applicable)"
     r"|(?:could|can)_?not_(?:verify|test|run|check|evaluate|reproduce)|unable|n_a$"
+)
+# Open outcomes for an overall verdict ("reproduction not attempted", "not yet
+# known"). Unlike for a claim, "could not reproduce" is a negative outcome here,
+# not an open one, so it is not listed.
+_UNRESOLVED_VERDICT_RE = re.compile(
+    r"(?:^|_)not_(?:yet|tested|run|attempted|evaluated|checked|executed|assessed|examined"
+    r"|applicable|determined|known|clear|completed|finished)(?=_|$)"
+    r"|(?:^|_)(?:could|can)_?not_(?:verify|test|run|check|evaluate|determine|assess)(?=_|$)"
+    r"|^n_a$"
 )
 _HEDGE_RE = re.compile(r"not_(?:fully|entirely|completely|all|quite)")
 _QUALIFIER_WORDS = {"with", "except", "but", "caveat", "caveats", "deviations", "differences", "minor"}
@@ -379,11 +390,18 @@ def normalize_verdict(value: Any) -> str:
         return "inconclusive"
     if _HEDGE_RE.search(slug) or tokens & _PARTIAL_WORDS:  # "not fully", "mostly"
         return "partially_reproducible"
+    # An open outcome is never upgraded: "reproduction pending", "reproducibility
+    # unknown" and "inconclusive - reproduction blocked" mention reproduction
+    # without claiming it.
+    if _UNRESOLVED_VERDICT_RE.search(slug) or tokens & _UNTESTED_WORDS:
+        return "inconclusive"
     if tokens & _NEGATIVE_WORDS or slug.startswith(("un", "ir", "non")):
         return "not_reproducible"
     if tokens & _QUALIFIER_WORDS:  # "reproducible with caveats"
         return "partially_reproducible"
-    return "reproducible"
+    if tokens & _POSITIVE_WORDS:  # an affirmative statement, not just the word stem
+        return "reproducible"
+    return "inconclusive"
 
 
 def normalize_claim_status(value: Any, default: Optional[str] = "not_attempted") -> Optional[str]:
@@ -402,7 +420,7 @@ def normalize_claim_status(value: Any, default: Optional[str] = "not_attempted")
     tokens = set(slug.split("_"))
     if _UNTESTED_RE.search(slug) or tokens & _UNTESTED_WORDS:
         return "not_attempted"
-    if tokens & _PARTIAL_WORDS:
+    if _HEDGE_RE.search(slug) or tokens & _PARTIAL_WORDS:  # "not fully reproduced"
         return "partially_reproduced"
     if tokens & _NEGATIVE_WORDS or slug.startswith(("unreproduc", "irreproduc", "non_reproduc")):
         return "not_reproduced"

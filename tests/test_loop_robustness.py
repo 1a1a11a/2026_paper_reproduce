@@ -30,6 +30,7 @@ from paper_agent.agent import (
     _claims_match,
     _evidence_digest,
     _run_fingerprint,
+    _title_tokens,
 )
 from paper_agent.prompts import FINALIZE_MESSAGE
 from paper_agent.schema import ClaimVerdict, CommandLogEntry, PaperInfo, ReproReport
@@ -508,8 +509,43 @@ def test_claims_match_rejects_claims_differing_in_a_key_word():
     assert not _claims_match("Training throughput improves by 2x on 8 GPUs",
                              "Inference throughput improves by 2x on 8 GPUs")
     assert not _claims_match("claim A", "claim B")
-    assert _claims_match("2.5x speedup over NumPy",
-                         "FastMatMul achieves a 2.5x speedup over NumPy on large matrices")
+
+
+def test_claims_match_keeps_claims_with_extra_scope_apart():
+    # A word only one claim has is extra scope, not a paraphrase.
+    title = _title_tokens("FastMatMul: A Faster Matrix Multiplication Kernel")
+    assert not _claims_match("2x speedup over NumPy on GPU",
+                             "2x speedup over NumPy on CPU and GPU", title)
+    assert not _claims_match("2.5x speedup over NumPy",
+                             "FastMatMul achieves a 2.5x speedup over NumPy on large matrices", title)
+    # The method's name (from the title), a plural, or a restating verb is not scope.
+    assert _claims_match("FastMatMul delivers a 2.1x speedup over the baseline",
+                         "2.1x speedup over the baseline", title)
+    assert _claims_match("2x speedup on 8 GPUs", "2x speedup on 8 GPU")
+    assert not _claims_match("FastMatMul delivers a 2.1x speedup over the baseline",
+                             "2.1x speedup over the baseline")  # no title: name unknown
+
+
+def test_merge_prep_keeps_a_broader_extracted_claim():
+    agent = ReproAgent(ReviewBackend([]))
+    report = _report(paper_claims=["2x speedup over NumPy on GPU"])
+    agent._merge_prep(report, {"claims": ["2x speedup over NumPy on CPU and GPU"]})
+    assert report.paper_claims == ["2x speedup over NumPy on GPU",
+                                   "2x speedup over NumPy on CPU and GPU"]
+
+
+def test_verify_claims_does_not_lend_a_narrow_verdict_to_a_broader_claim():
+    backend = ReviewBackend([], verdicts={"CPU and GPU": "partially_reproduced"})
+    agent = ReproAgent(backend)
+    report = _report(
+        paper_claims=["2x speedup over NumPy on CPU and GPU"],
+        claim_verdicts=[ClaimVerdict(claim="2x speedup over NumPy on GPU", status="reproduced")],
+    )
+    agent._verify_claims(MagicMock(), report, [])
+    statuses = {v.claim: v.status for v in report.claim_verdicts}
+    # Both are adjudicated: the GPU result does not stand in for the CPU+GPU claim.
+    assert statuses == {"2x speedup over NumPy on CPU and GPU": "partially_reproduced",
+                        "2x speedup over NumPy on GPU": "reproduced"}
 
 
 def test_report_written_alongside_vm_disconnect_is_kept():

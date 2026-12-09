@@ -263,49 +263,73 @@ _CLAIM_STOPWORDS = {
     "a", "an", "the", "on", "of", "over", "in", "for", "to", "and", "or", "with", "by", "at",
     "vs", "versus", "than", "is", "are", "be", "its", "their", "our", "we", "that", "this",
     "from", "as", "it", "achieves", "achieve", "achieving", "compared",
+    # Verbs that restate a claim rather than scope it ("FastMatMul delivers ...").
+    "shows", "show", "demonstrates", "demonstrate", "yields", "yield", "delivers", "deliver",
+    "provides", "provide", "obtains", "obtain", "reaches", "reach", "attains", "attain",
 }
 _CLAIM_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
+def _claim_token(token: str) -> str:
+    token = token.strip(".")
+    # Plural and singular are the same claim ("8 GPUs" / "8 GPU").
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss") and token[-2].isalpha():
+        token = token[:-1]
+    return token
+
+
 def _claim_tokens(text: str) -> set[str]:
-    tokens = {t.strip(".") for t in re.findall(r"[a-z0-9][a-z0-9.%+-]*", (text or "").lower())}
+    tokens = {_claim_token(t) for t in re.findall(r"[a-z0-9][a-z0-9.%+-]*", (text or "").lower())}
     return tokens - _CLAIM_STOPWORDS - {""}
+
+
+def _title_tokens(title: str) -> frozenset[str]:
+    """Words of the paper's title, which name its method rather than scope a claim."""
+    if not title or title == "(unknown title)":
+        return frozenset()
+    return frozenset(_claim_tokens(title))
 
 
 def _claim_numbers(text: str) -> set[float]:
     return {float(n) for n in _CLAIM_NUMBER_RE.findall(text or "")}
 
 
-def _claims_match(a: str, b: str) -> bool:
+def _claims_match(a: str, b: str, context: frozenset[str] = frozenset()) -> bool:
     """Whether two claim texts state the same claim (paraphrase-tolerant).
 
     The main agent restates the claims it graded ("FastMatMul achieves a 2.5x
     speedup over NumPy on 1024x1024" vs the extracted "2.5x speedup over NumPy on
     1024x1024 matmul"), so exact text matching lost its verdicts. Deliberately
-    conservative, since a wrong match attaches a verdict to the wrong claim while
-    a missed one only lists a claim twice: numbers must agree (one set contained
-    in the other) and every word of the shorter claim must appear in the longer
-    one, allowing for compounds ("matmul" inside "fastmatmul"). Very short claims
-    must have the same words.
+    conservative, since a wrong match drops a claim or attaches a verdict to the
+    wrong one while a missed match only lists a claim twice: numbers must agree
+    (one set contained in the other), and every word of EACH claim must appear in
+    the other, allowing for compounds ("matmul" inside "fastmatmul") and for
+    ``context`` words (the paper's title, i.e. its method's name). A word only one
+    claim has is extra scope: "2x speedup on GPU" is not "2x speedup on CPU and
+    GPU". Very short claims must have the same words.
     """
     if _claim_key(a) == _claim_key(b):
         return True
     nums_a, nums_b = _claim_numbers(a), _claim_numbers(b)
     if not (nums_a <= nums_b or nums_b <= nums_a):
         return False
-    short, long = sorted((_claim_tokens(a), _claim_tokens(b)), key=len)
-    if not short:
+    tokens_a, tokens_b = _claim_tokens(a), _claim_tokens(b)
+    core_a, core_b = tokens_a - context, tokens_b - context
+    if not core_a or not core_b:
         return False
+    short, long = sorted((core_a, core_b), key=len)
     if len(short) < 3:
         return short == long
 
-    def _absorbed(token: str) -> bool:
-        return token in long or any(
+    def _absorbed(token: str, others: set[str]) -> bool:
+        return token in others or any(
             len(token) >= 4 and len(other) >= 4 and (token in other or other in token)
-            for other in long
+            for other in others
         )
 
-    return all(_absorbed(token) for token in short)
+    return all(_absorbed(t, tokens_b | context) for t in core_a) and all(
+        _absorbed(t, tokens_a | context) for t in core_b
+    )
 
 
 def _cap_verdict_to_claims(report: ReproReport) -> Optional[str]:
@@ -983,10 +1007,11 @@ class ReproAgent:
         if repository.get("license_spdx") and not report.repository.license_spdx:
             report.repository.license_spdx = repository["license_spdx"]
 
+        context = _title_tokens(report.paper.title)
         for claim in prep.get("claims") or []:
             # The main agent often restates an extracted claim in its own words;
             # a near-duplicate would be adjudicated (and listed) twice.
-            if not any(_claims_match(claim, existing) for existing in report.paper_claims):
+            if not any(_claims_match(claim, existing, context) for existing in report.paper_claims):
                 report.paper_claims.append(claim)
 
         env_plan = prep.get("environment_plan") or {}
@@ -1082,10 +1107,11 @@ class ReproAgent:
         # erase them. A verdict for a claim missing from paper_claims is
         # adjudicated as a claim of its own instead of being silently dropped.
         priors: list[Optional[ClaimVerdict]] = [None] * len(claims)
+        context = _title_tokens(report.paper.title)
         for verdict in report.claim_verdicts:
             index = next(
                 (i for i, claim in enumerate(claims)
-                 if priors[i] is None and _claims_match(claim, verdict.claim)),
+                 if priors[i] is None and _claims_match(claim, verdict.claim, context)),
                 None,
             )
             if index is None:
