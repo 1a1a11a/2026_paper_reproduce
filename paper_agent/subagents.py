@@ -653,7 +653,8 @@ def verify_claim(
 
 _CRITIQUE_SYSTEM = """\
 You are a skeptical reproducibility-report reviewer. You are given a finished reproduction report as
-JSON. Check it for honesty and completeness, NOT for style. Look for: verdicts not backed by the
+JSON, followed by a digest of the commands the run executed and their output. Check it for honesty
+and completeness, NOT for style. Look for: verdicts not backed by the
 evidence/execution log; an overall verdict or confidence that is too optimistic given the blockers;
 claims marked reproduced without a concrete measured value; and important gaps (e.g. a license or
 key experiment never actually checked). Do not run tools.
@@ -675,15 +676,25 @@ def critique_report(
     session: ReproToolSession,
     *,
     report_json: str,
+    evidence_digest: str = "",
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """Run the report-critic sub-agent; return a critique dict."""
     _emit(action_logger, "Sub-agent: critiquing the report")
-    user = (
-        "Review this reproduction report for honesty and completeness. Report JSON:\n\n"
-        f"{report_json[:12000]}\n\nOutput the <critique> JSON."
-    )
+    parts = [
+        "Review this reproduction report for honesty and completeness. Report JSON:",
+        "",
+        report_json[:14000],
+    ]
+    if evidence_digest:
+        parts += [
+            "",
+            "Evidence the run actually gathered (commands, their output, files read):",
+            evidence_digest[:10000],
+        ]
+    parts += ["", "Output the <critique> JSON."]
+    user = "\n".join(parts)
     try:
         text = run_tool_subagent(
             backend, session, system=_CRITIQUE_SYSTEM, user=user,
