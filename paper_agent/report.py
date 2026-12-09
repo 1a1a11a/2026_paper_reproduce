@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from paper_agent.schema import ClaimVerdict, PlanStep, ReproReport
 
 _CHECK = "✓"
@@ -266,6 +268,40 @@ def _environment_section(report: ReproReport) -> str:
     return "\n".join(lines)
 
 
+# Who ran a command, when it was not the main reproduction loop.
+_SOURCE_LABELS = {
+    "inspect_environment": "environment check",
+    "find_repository": "repository search",
+    "verify_claim": "claim adjudicator",
+    "audit_integrity": "integrity auditor",
+}
+# Failures are explained at the end of the output (tracebacks, compiler errors).
+_ERROR_TAIL_CHARS = 800
+
+
+def _source_label(source: str) -> str:
+    return _SOURCE_LABELS.get(source, source.replace("_", " "))
+
+
+def _fenced(text: str) -> str:
+    """A fenced code block that backticks inside ``text`` cannot close early."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _failure_output(entry) -> tuple[str, str]:
+    """(stream, text): the tail of stderr, or of stdout when stderr is empty."""
+    for stream, text in (("stderr", entry.stderr), ("stdout", entry.stdout)):
+        text = (text or "").strip()
+        if not text:
+            continue
+        if len(text) > _ERROR_TAIL_CHARS:
+            text = "... (earlier output truncated)\n" + text[-_ERROR_TAIL_CHARS:]
+        return stream, text
+    return "", ""
+
+
 def _execution_log_section(report: ReproReport) -> str:
     log = report.execution_log
     if not log:
@@ -283,23 +319,26 @@ def _execution_log_section(report: ReproReport) -> str:
     ]
     for entry in log:
         status = _CHECK if entry.success else _CROSS
+        by = f" *({_cell(_source_label(entry.source))})*" if entry.source else ""
         lines.append(
             f"| {entry.step_number} | {status} | {entry.duration_seconds:.1f}s "
-            f"| {_code(entry.command, 60)} |"
+            f"| {_code(entry.command, 60)}{by} |"
         )
 
     failed_entries = [entry for entry in log if not entry.success]
     if failed_entries:
         lines += ["", "### Failed Command Details", ""]
         for entry in failed_entries:
-            lines.append(f"**Step {entry.step_number}:** {_code(entry.command)}")
+            by = f" ({_source_label(entry.source)})" if entry.source else ""
+            lines.append(f"**Step {entry.step_number}{by}:** {_code(entry.command)}")
             if entry.cwd:
                 lines.append(f"*Working directory: {_code(entry.cwd)}*")
             lines.append(f"*Exit code: {entry.exit_code} | Duration: {entry.duration_seconds:.1f}s*")
-            stderr = entry.stderr.strip()
-            if stderr:
-                preview = stderr[:500] + ("\n... (truncated)" if len(stderr) > 500 else "")
-                lines.append(f"```\n{preview}\n```")
+            stream, text = _failure_output(entry)
+            if text:
+                if stream == "stdout":
+                    lines.append("*(no stderr; end of stdout)*")
+                lines.append(_fenced(text))
             lines.append("")
     lines.append("")
     return "\n".join(lines)
