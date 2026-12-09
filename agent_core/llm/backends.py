@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import uuid
 from typing import Any, Callable, Optional
 
 from agent_core.llm.retry import RateLimitPolicy
@@ -197,7 +198,13 @@ class OpenAIBackend(LLMBackend):
 
     @staticmethod
     def _parse(response) -> LLMResponse:
-        choice = response.choices[0]
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            # Some OpenAI-compatible servers answer an overloaded or filtered
+            # request with no choices; treat it as an empty, unexplained stop
+            # (the loop nudges) rather than crashing on choices[0].
+            return LLMResponse(text="", tool_calls=[], stop_reason="other")
+        choice = choices[0]
         msg = choice.message
         text = getattr(msg, "content", None) or ""
         finish_reason = getattr(choice, "finish_reason", None)
@@ -215,8 +222,11 @@ class OpenAIBackend(LLMBackend):
                 if finish_reason == "length":
                     continue
                 arguments = {}
+            # vLLM/Ollama-style servers may omit the id; every tool result must
+            # reference its call, so synthesize a unique one.
+            call_id = getattr(tc, "id", None) or f"call_{uuid.uuid4().hex[:24]}"
             tool_calls.append(
-                ToolCall(id=tc.id, name=tc.function.name, arguments=arguments)
+                ToolCall(id=call_id, name=tc.function.name, arguments=arguments)
             )
         stop = _map_stop_reason(
             finish_reason,

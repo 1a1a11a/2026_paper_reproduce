@@ -184,3 +184,38 @@ def test_markdown_renders_integrity_audit():
 def test_markdown_omits_integrity_section_when_clean():
     md = format_markdown(_report())
     assert "Evaluation Integrity Audit" not in md
+
+
+def _failed(**kw) -> CommandLogEntry:
+    base = dict(command="python train.py", stdout="", stderr="", exit_code=1,
+                duration_seconds=1.0, timestamp=datetime.now(tz=timezone.utc),
+                success=False, step_number=3)
+    base.update(kw)
+    return CommandLogEntry(**base)
+
+
+def test_failed_command_shows_the_end_of_a_long_traceback():
+    traceback = "Traceback (most recent call last):\n" + "  frame\n" * 400
+    traceback += "ModuleNotFoundError: No module named 'torch'"
+    md = format_markdown(_report(execution_log=[_failed(stderr=traceback)]))
+    # The exception line is at the end; a head-only preview would cut it off.
+    assert "No module named 'torch'" in md
+    assert "earlier output truncated" in md
+
+
+def test_failed_command_without_stderr_shows_stdout():
+    md = format_markdown(_report(execution_log=[_failed(stdout="make: *** [all] Error 2")]))
+    assert "make: *** [all] Error 2" in md
+    assert "no stderr" in md
+
+
+def test_failure_output_with_backticks_cannot_break_the_code_fence():
+    md = format_markdown(_report(execution_log=[_failed(stderr="bad ``` fence\nmore")]))
+    body = md.split("### Failed Command Details", 1)[1]
+    assert "````\nbad ``` fence\nmore\n````" in body
+
+
+def test_execution_log_names_the_sub_agent_that_ran_a_command():
+    entry = _failed(command="grep -rn seed .", source="audit_integrity", success=True, exit_code=0)
+    md = format_markdown(_report(execution_log=[entry]))
+    assert "integrity auditor" in md

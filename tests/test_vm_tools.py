@@ -220,11 +220,11 @@ def test_vm_run_command_ssh_timeout_returns_error_and_closes_channel():
 
     ex = VMExecutor()
     ex._ssh = mock_ssh
-    data = json.loads(ex.run_command("sleep forever", timeout_seconds=0))
+    data = json.loads(ex.run_command("sleep forever", timeout_seconds=1))
 
     assert data["success"] is False
     assert data["exit_code"] == -1
-    assert "Command timed out after 0s" in data["stderr"]
+    assert "Command timed out after 1s" in data["stderr"]
     assert "partial stdout" in data["stdout"]
     channel.close.assert_called_once()
 
@@ -367,7 +367,11 @@ def test_vm_run_command_local_mode_strips_reviewer_secrets_from_env(monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
     monkeypatch.setenv("ARTIFACT_FRIENDLY_VAR", "keep-me")
 
-    data = json.loads(_local_executor().run_command("env"))
+    # Filter to the variables under test: a full `env` dump is longer than the
+    # output cap on a busy machine, and a clamped dump proves nothing either way.
+    data = json.loads(_local_executor().run_command(
+        "env | grep -E '^(HOTCRP_PASSWORD|GITHUB_TOKEN|ANTHROPIC_API_KEY|ARTIFACT_FRIENDLY_VAR)='"
+    ))
     assert data["success"] is True
     assert "super-secret" not in data["stdout"]
     assert "ghp_secret" not in data["stdout"]

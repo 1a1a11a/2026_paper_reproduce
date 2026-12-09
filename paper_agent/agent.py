@@ -24,20 +24,32 @@ from typing import Any, Callable, Optional
 from agent_core.checkpoint import Checkpoint, clear_checkpoint, load_checkpoint, save_checkpoint
 from agent_core.history import evict_old_tool_results
 from agent_core.llm.backends import LLMBackend
-from agent_core.llm.transcript import ToolCall, ToolResult, Turn
+from agent_core.llm.transcript import LLMResponse, ToolCall, ToolResult, Turn
+from agent_core.review_parsing import extract_execution_log
 
 from paper_agent.parsing import (
     MAX_REPAIR_ATTEMPTS,
     build_report,
-    extract_report_json,
     load_report_payload,
+    looks_like_report,
     repair_prompt,
 )
-from paper_agent.prompts import WRAP_UP_MESSAGE, build_initial_message, system_prompt
+from paper_agent.prompts import (
+    BUDGET_EXHAUSTED_MESSAGE,
+    CONTINUE_MESSAGE,
+    FINALIZE_MESSAGE,
+    INTERRUPTED_MESSAGE,
+    TOOLS_DISABLED_RESULT,
+    TRUNCATED_MESSAGE,
+    WRAP_UP_MESSAGE,
+    build_initial_message,
+    system_prompt,
+)
 from paper_agent.schema import (
     ClaimVerdict,
     EnvironmentPlan,
     IntegrityConcern,
+    PaperInfo,
     PaperSummary,
     ReproReport,
     VMContext,
@@ -57,19 +69,40 @@ from paper_agent.tools.session import ReproToolSession
 _MAX_TOKENS = 8096
 _MAX_ITERATIONS = 200  # cloning + building + running needs many turns
 _WRAP_UP_MARGIN = 40
-_REPAIR_MAX_TOKENS = 4096
-_MAX_CONTINUATION_NUDGES = 3  # text-only mid-run responses to push past before giving up
+# Consecutive unproductive turns (no tool call, no report) to push past before
+# giving up on the loop; any tool call resets the count.
+_MAX_CONTINUATION_NUDGES = 3
+# Requests for the final report after the loop ends without one.
+_MAX_FINALIZE_ATTEMPTS = 2
+# Commands guaranteed to the integrity auditor even when the main loop spent
+# the whole budget, so it can inspect the workspace it is auditing.
+_AUDIT_STEP_ALLOWANCE = 8
 _LOG_PREVIEW_LIMIT = 220
 
 
-def _run_fingerprint(mode: str, pdf_source: str, repo_hint: Optional[str]) -> str:
+def _file_digest(path: str) -> str:
+    """Short content hash of a file ("" if unreadable)."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    except (OSError, TypeError, ValueError):
+        return ""
+    return digest.hexdigest()[:16]
+
+
+def _run_fingerprint(
+    mode: str, pdf_source: str, repo_hint: Optional[str], pdf_digest: str = ""
+) -> str:
     """Identity of one (paper, mode) run, stored in its checkpoint.
 
     The default checkpoint path is fixed per mode (repro_report_<mode>.checkpoint.json),
     so without this a crashed run's checkpoint for paper A would be resumed as
-    paper B's run.
+    paper B's run. The PDF's content hash is part of it because the same path
+    (or the CLI's downloaded ``input_paper.pdf``) can hold a different paper.
     """
-    key = "|".join([mode, pdf_source or "", repo_hint or ""])
+    key = "|".join([mode, pdf_source or "", repo_hint or "", pdf_digest or ""])
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 # A secret value is a single-/double-quoted string (which may contain spaces) or
@@ -112,7 +145,67 @@ _VERDICT_RANK = {
 _CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
 
 
-def _evidence_digest(report: ReproReport, max_entries: int = 140, max_chars: int = 24000) -> str:
+def _json_object(text: object) -> Optional[dict]:
+    if not isinstance(text, str):
+        return None
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _head_tail(text: str, limit: int) -> str:
+    """Keep both ends of a long output: results and tracebacks are printed last."""
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    return f"{text[:head]} [...] {text[-(limit - head):]}"
+
+
+def _streams(stdout: object, stderr: object) -> str:
+    """One command's output: stdout, then stderr (many tools print results there)."""
+    parts = []
+    if str(stdout or "").strip():
+        parts.append(str(stdout).strip())
+    if str(stderr or "").strip():
+        parts.append(f"[stderr] {str(stderr).strip()}")
+    return "\n".join(parts)
+
+
+def _evidence_items(report: ReproReport, tool_trace: Optional[list[dict]]) -> list[tuple[str, str]]:
+    """(header, output) per executed command and per file read, oldest first."""
+    items: list[tuple[str, str]] = []
+    for entry in tool_trace or []:
+        tool = entry.get("tool")
+        if tool not in ("vm_run_command", "vm_read_file"):
+            continue
+        payload = _json_object(entry.get("output"))
+        if payload is None:
+            continue
+        inputs = entry.get("input") if isinstance(entry.get("input"), dict) else {}
+        if tool == "vm_run_command":
+            if "exit_code" not in payload:  # blocked, over budget, not connected: never ran
+                continue
+            command = payload.get("command") or inputs.get("command") or ""
+            header = f"$ {_single_line(command, 180)} (exit {payload.get('exit_code')})"
+            items.append((header, _streams(payload.get("stdout"), payload.get("stderr"))))
+        elif "content" in payload:
+            path = payload.get("remote_path") or inputs.get("remote_path") or ""
+            items.append((f"[read file] {_single_line(path, 180)}", str(payload.get("content") or "")))
+    if not items:
+        for log_entry in report.execution_log:
+            header = f"$ {_single_line(log_entry.command, 180)} (exit {log_entry.exit_code})"
+            items.append((header, _streams(log_entry.stdout, log_entry.stderr)))
+    return items
+
+
+def _evidence_digest(
+    report: ReproReport,
+    tool_trace: Optional[list[dict]] = None,
+    max_entries: int = 140,
+    max_chars: int = 24000,
+) -> str:
     """Compact text digest of what the run actually executed, for claim adjudication.
 
     Benchmarks run *after* environment setup, so their measured values live in the
@@ -124,43 +217,215 @@ def _evidence_digest(report: ReproReport, max_entries: int = 140, max_chars: int
     whether a claim's experiment ran at all (the "attempted vs not_attempted"
     distinction), and (2) fuller output for the commands most likely to carry
     results — newest first — until the char budget is spent.
+
+    With ``tool_trace`` the digest also covers files read with ``vm_read_file``
+    (results JSON/CSV) and commands run by review sub-agents. Each output keeps
+    stdout *and* stderr, and both its head and its tail.
     """
-    log = report.execution_log
-    entries = list(log[-max_entries:]) if len(log) > max_entries else list(log)
-    dropped = len(log) - len(entries)
+    items = _evidence_items(report, tool_trace)
+    kept = items[-max_entries:]
 
+    # The one-line trace may use at most ~40% of the budget (newest lines win),
+    # so a long run still leaves room for the outputs that carry the results.
+    shown: list[str] = []
+    trace_budget = max_chars * 2 // 5
+    for header, _ in reversed(kept):
+        if len(header) + 1 > trace_budget:
+            break
+        shown.append(header)
+        trace_budget -= len(header) + 1
+    shown.reverse()
     trace: list[str] = []
-    if dropped > 0:
+    if len(items) > len(shown):
         trace.append(
-            f"[... {dropped} earlier command(s) omitted; showing the {len(entries)} most recent ...]"
+            f"[... {len(items) - len(shown)} earlier step(s) omitted; showing the "
+            f"{len(shown)} most recent ...]"
         )
-    for entry in entries:
-        trace.append(f"$ {entry.command[:180]} (exit {entry.exit_code})")
-    trace_text = "\n".join(trace)
+    trace += shown
 
+    head = "Commands executed and files read (oldest first):"
+    out_head = "Output of the most recent steps (newest first):"
+    text = "\n".join([head, *trace])
     # Newest first: the final benchmark commands hold the measured values the
     # adjudicator needs, so they must survive the char budget ahead of setup.
     outputs: list[str] = []
-    budget = max_chars - len(trace_text)
-    for entry in reversed(entries):
+    budget = max_chars - len(text) - len(out_head) - 3  # "\n\n" + heading + "\n"
+    for header, out in reversed(kept):
         if budget <= 0:
             break
-        out = (entry.stdout or entry.stderr or "").strip().replace("\n", " ")
+        out = out.strip().replace("\n", " ")
         if not out:
             continue
-        block = f"$ {entry.command[:180]} (exit {entry.exit_code}) -> {out[:1500]}"
-        outputs.append(block[:budget])
+        block = f"{header} -> {_head_tail(out, 1500)}"[:budget]
+        outputs.append(block)
         budget -= len(block) + 1
 
-    parts = ["Commands executed (oldest first):", trace_text]
     if outputs:
-        parts += ["", "Output of the most recent commands (newest first):", "\n".join(outputs)]
-    return "\n".join(parts)
+        text += "\n\n" + out_head + "\n" + "\n".join(outputs)
+    return text
 
 
 def _claim_key(text: str) -> str:
     """Normalized key for matching a main-run verdict's claim to a paper_claims entry."""
     return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+_CLAIM_STOPWORDS = {
+    "a", "an", "the", "on", "of", "over", "in", "for", "to", "and", "or", "with", "by", "at",
+    "vs", "versus", "than", "is", "are", "be", "its", "their", "our", "we", "that", "this",
+    "from", "as", "it", "achieves", "achieve", "achieving", "compared",
+    # Words that restate a claim rather than scope it ("our method delivers ...").
+    "shows", "show", "demonstrates", "demonstrate", "yields", "yield", "delivers", "deliver",
+    "provides", "provide", "obtains", "obtain", "reaches", "reach", "attains", "attain",
+    "method", "approach", "technique", "proposed",
+}
+_BARE_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _claim_token(token: str) -> str:
+    token = token.strip(".")
+    # "speed-up" is "speedup"; "imagenet-21k" and "top-1" keep their hyphen.
+    token = re.sub(r"(?<=[a-z])-(?=[a-z])", "", token)
+    # Plural and singular are the same claim ("8 GPUs" / "8 GPU").
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss") and token[-2].isalpha():
+        token = token[:-1]
+    return token
+
+
+def _claim_words(text: str) -> list[str]:
+    words: list[str] = []
+    for raw in re.findall(r"[a-z0-9][a-z0-9.%+-]*", (text or "").lower()):
+        raw = raw.strip(".")
+        if not raw or raw in _CLAIM_STOPWORDS:  # before the plural rule: "this", "reaches"
+            continue
+        word = _claim_token(raw)
+        if word and word not in _CLAIM_STOPWORDS:
+            words.append(word)
+    return words
+
+
+def _claim_tokens(text: str) -> set[str]:
+    return set(_claim_words(text))
+
+
+def _claim_quantities(text: str, context: frozenset[str] = frozenset()) -> set[str]:
+    """Numbers with their units ("2 hour", "8 gpu", "2.5x", "70%").
+
+    Binding a number to its unit keeps "2 hours on 8 GPUs" apart from "8 hours
+    on 2 GPUs". A bare number right after a title word is part of a name
+    ("Llama 2"), not a quantity.
+    """
+    words = _claim_words(text)
+    quantities: set[str] = set()
+    for i, word in enumerate(words):
+        if not word[0].isdigit():
+            continue
+        if not _BARE_NUMBER_RE.fullmatch(word):
+            quantities.add(word)  # carries its unit: "2.5x", "70%", "1024x1024"
+            continue
+        if i and words[i - 1] in context:
+            continue
+        unit = words[i + 1] if i + 1 < len(words) and not words[i + 1][0].isdigit() else ""
+        quantities.add(f"{word} {unit}".strip())
+    return quantities
+
+
+def _title_tokens(title: str) -> frozenset[str]:
+    """Words of the paper's title, which name its method rather than scope a claim."""
+    if not title or title == "(unknown title)":
+        return frozenset()
+    return frozenset(_claim_tokens(title))
+
+
+def _claims_match(a: str, b: str, context: frozenset[str] = frozenset()) -> bool:
+    """Whether two claim texts state the same claim (paraphrase-tolerant).
+
+    The main agent restates the claims it graded ("FastMatMul achieves a 2.5x
+    speedup over NumPy on 1024x1024" vs the extracted "2.5x speedup over NumPy on
+    1024x1024 matmul"), so exact text matching lost its verdicts. Deliberately
+    conservative, since a wrong match drops a claim or attaches a verdict to the
+    wrong one while a missed match only lists a claim twice: the quantities must
+    be the same (numbers with their units), and so must the remaining words,
+    ignoring stopwords, plurals, restating verbs and ``context`` (the words of
+    the paper's title, i.e. its method's name, including parts of it: "matmul"
+    in "FastMatMul"). A word only one claim has is extra scope: "2x speedup on
+    GPU" is not "2x speedup on CPU and GPU", and GLUE is not SuperGLUE.
+    """
+    if _claim_key(a) == _claim_key(b):
+        return True
+    if _claim_quantities(a, context) != _claim_quantities(b, context):
+        return False
+
+    def _named(token: str) -> bool:
+        return token in context or (
+            len(token) >= 4 and any(len(word) > len(token) and token in word for word in context)
+        )
+
+    core_a = {t for t in _claim_tokens(a) if not _named(t)}
+    core_b = {t for t in _claim_tokens(b) if not _named(t)}
+    return bool(core_a) and core_a == core_b
+
+
+def _cap_verdict_to_claims(report: ReproReport) -> Optional[str]:
+    """Lower the overall verdict to what the claim verdicts support; return a note.
+
+    Used after independent per-claim adjudication (deep mode): an overall
+    "reproducible" must not stand when the adjudicators found a headline claim
+    not reproduced or never exercised. Never raises a verdict.
+    """
+    statuses = [v.status for v in report.claim_verdicts]
+    if not statuses:
+        return None
+    if all(s == "reproduced" for s in statuses):
+        supported = "reproducible"
+    elif any(s in ("reproduced", "partially_reproduced") for s in statuses):
+        supported = "partially_reproducible"
+    elif any(s == "not_reproduced" for s in statuses):
+        supported = "not_reproducible"
+    else:
+        supported = "inconclusive"
+    if _VERDICT_RANK[supported] >= _VERDICT_RANK.get(report.overall_verdict, 0):
+        return None
+    previous = report.overall_verdict
+    report.overall_verdict = supported
+    counts: dict[str, int] = {}
+    for status in statuses:
+        counts[status] = counts.get(status, 0) + 1
+    detail = ", ".join(f"{n} {s.replace('_', ' ')}" for s, n in counts.items())
+    return (
+        f"Overall verdict capped from {previous} to {supported}: the independently adjudicated "
+        f"claim verdicts ({detail}) do not support a stronger verdict."
+    )
+
+
+def _vm_steps_used(tool_trace: list[dict]) -> int:
+    """Commands that consumed a step of the VM budget, from a (restored) trace."""
+    used = 0
+    for entry in tool_trace:
+        if entry.get("tool") != "vm_run_command":
+            continue
+        payload = _json_object(entry.get("output"))
+        if payload is not None and isinstance(payload.get("step_number"), int):
+            used += 1
+    return used
+
+
+def _append_user_text(transcript: list[Turn], text: str) -> None:
+    """Add ``text`` to the trailing user turn (e.g. tool results), or start one."""
+    if transcript and transcript[-1].role == "user":
+        existing = transcript[-1].text or ""
+        transcript[-1].text = f"{existing}\n\n{text}" if existing.strip() else text
+    else:
+        transcript.append(Turn(role="user", text=text))
+
+
+def _budget_exhausted(result: str) -> bool:
+    payload = _json_object(result)
+    return bool(payload) and payload.get("error") == "step_budget_exceeded"
+
+
+def _strip_outputs(tool_trace: list[dict]) -> list[dict]:
+    return [{k: v for k, v in entry.items() if k != "output"} for entry in tool_trace]
 
 
 def _has_signal(verdict: ClaimVerdict) -> bool:
@@ -289,14 +554,20 @@ class ReproAgent:
         checkpoint_path: Optional[str] = None,
         resume: bool = False,
     ) -> ReproReport:
-        """Run the reproduction loop and return a structured ReproReport."""
-        session = ReproToolSession(pdf_path=pdf_path, vm_context=vm_context)
+        """Run the reproduction loop and return a structured ReproReport.
+
+        The run always ends in a report. When the model never produces a parseable
+        ``<repro_report>``, an "inconclusive" report is assembled from the gathered
+        evidence instead of raising, and the checkpoint is kept so ``--resume`` can
+        retry the final report.
+        """
+        session = ReproToolSession(pdf_path=pdf_path, vm_context=vm_context, workdir=workdir)
         prompt = system_prompt(mode)
         _emit(
             self.action_logger,
             f"Started {mode} run with {self.backend.name} model {self.model}",
         )
-        fingerprint = _run_fingerprint(mode, pdf_source, repo_hint)
+        fingerprint = _run_fingerprint(mode, pdf_source, repo_hint, _file_digest(pdf_path))
         try:
             transcript, tool_trace, start_iter, wrap_up_sent, last_text, prep = self._initial_state(
                 session,
@@ -313,6 +584,10 @@ class ReproAgent:
                 fingerprint=fingerprint,
             )
             continuation_nudges = 0
+            budget_notice_sent = False
+            # A report written alongside a closing vm_disconnect call stays the
+            # final answer unless the model gathers more evidence after it.
+            report_candidate = ""
 
             for iteration in range(start_iter, self.max_iterations):
                 label = iteration + 1
@@ -329,7 +604,7 @@ class ReproAgent:
                     max_tokens=self._max_tokens,
                     on_retry=lambda m: _emit(self.action_logger, m),
                 )
-                last_text = response.text
+                last_text = response.text or ""
                 _emit(
                     self.action_logger,
                     f"Iteration {label}: received response in {time.monotonic() - started:.1f}s "
@@ -341,41 +616,49 @@ class ReproAgent:
                 )
 
                 if response.tool_calls:
+                    continuation_nudges = 0
+                    if any(call.name != "vm_disconnect" for call in response.tool_calls):
+                        report_candidate = ""  # new evidence supersedes an earlier report
+                    elif looks_like_report(last_text):
+                        report_candidate = last_text
                     results = self._run_tools(session, response.tool_calls, iteration, label, tool_trace)
                     transcript.append(Turn(role="user", tool_results=results))
-                elif (
-                    response.stop_reason == "complete"
-                    and not extract_report_json(response.text)
-                    and continuation_nudges < _MAX_CONTINUATION_NUDGES
-                ):
-                    # A text-only planning turn is not the final report; ending
-                    # here would let the repair path fabricate one with no
-                    # evidence. Nudge the model to keep going.
-                    continuation_nudges += 1
-                    transcript.append(
-                        Turn(
-                            role="user",
-                            text=(
-                                "You stopped without the final <repro_report> block. "
-                                "If the run is complete, output the final report now "
-                                "inside <repro_report>...</repro_report>. Otherwise "
-                                "continue by calling the tools you need."
-                            ),
+                    if not budget_notice_sent and any(
+                        _budget_exhausted(r.content) for r in results
+                    ):
+                        # Out of commands: say so now rather than letting the
+                        # model burn iterations on refused commands.
+                        _append_user_text(transcript, BUDGET_EXHAUSTED_MESSAGE)
+                        budget_notice_sent = wrap_up_sent = True
+                        _emit(self.action_logger, f"Iteration {label}: command budget used up; asked for the report")
+                else:
+                    nudge = self._continuation_nudge(response)
+                    if nudge is None:
+                        break  # the final report (or an attempt at it): parse below
+                    if report_candidate and response.stop_reason == "complete":
+                        last_text = report_candidate  # e.g. "Done." after the report
+                        break
+                    if continuation_nudges >= _MAX_CONTINUATION_NUDGES:
+                        _emit(
+                            self.action_logger,
+                            f"Iteration {label}: no tool call or report after "
+                            f"{continuation_nudges} nudge(s); ending the loop",
                         )
-                    )
+                        break
+                    # A planning turn, a provider hiccup (stop reason "other",
+                    # e.g. a malformed function call) or a cut-off reply is not
+                    # the end of the run: nudge the model to keep going.
+                    continuation_nudges += 1
+                    _append_user_text(transcript, nudge)
                     _emit(
                         self.action_logger,
-                        f"Iteration {label}: text-only response without a report; "
-                        f"nudging the model to continue "
+                        f"Iteration {label}: no tool call and no report "
+                        f"(stop_reason={response.stop_reason}); nudging the model to continue "
                         f"({continuation_nudges}/{_MAX_CONTINUATION_NUDGES})",
                     )
-                else:
-                    if response.stop_reason != "complete":
-                        _emit(self.action_logger, f"Iteration {label}: stopping on stop_reason={response.stop_reason}")
-                    break
 
                 if iteration >= self.wrap_up_at and not wrap_up_sent:
-                    transcript[-1].text = WRAP_UP_MESSAGE
+                    _append_user_text(transcript, WRAP_UP_MESSAGE)
                     wrap_up_sent = True
                     _emit(self.action_logger, f"Iteration {label}: injected wrap-up prompt")
 
@@ -401,10 +684,31 @@ class ReproAgent:
                             "continuing without checkpoint",
                         )
 
-            report = self._parse_report(last_text, mode, pdf_source, tool_trace)
+            if report_candidate and not looks_like_report(last_text):
+                last_text = report_candidate
+            raw, reason = self._finalize_report(prompt, transcript, last_text)
+            if raw is None:
+                _emit(
+                    self.action_logger,
+                    f"No final report ({reason}); writing an inconclusive report from the "
+                    "gathered evidence. The checkpoint is kept for --resume.",
+                )
+                report = self._fallback_report(
+                    mode=mode, pdf_source=pdf_source, paper_title=paper_title,
+                    tool_trace=tool_trace, reason=reason,
+                )
+                return self._merge_prep(report, prep)
+
+            report = build_report(
+                raw=raw, mode=mode, pdf_source=pdf_source, tool_trace=tool_trace, model=self.model
+            )
             report = self._merge_prep(report, prep)
             if self.enable_subagents:
-                report = self._review(session, report, mode, tool_trace)
+                report = self._review(session, report, mode, tool_trace, workdir=workdir)
+                # Review sub-agents (auditor, adjudicators) ran tools too: their
+                # commands belong in the report's execution record.
+                report.tool_trace = _strip_outputs(tool_trace)
+                report.execution_log = extract_execution_log(tool_trace)
             _emit(self.action_logger, f"Run completed with {len(tool_trace)} tool calls")
             if checkpoint_path:
                 clear_checkpoint(checkpoint_path)
@@ -414,6 +718,130 @@ class ReproAgent:
             raise
         finally:
             session.close()
+
+    @staticmethod
+    def _continuation_nudge(response: LLMResponse) -> Optional[str]:
+        """The message that keeps a tool-less turn going, or None for a final report."""
+        text = response.text or ""
+        stop = response.stop_reason
+        if looks_like_report(text):
+            if stop != "truncated":
+                return None
+            # Cut off at the token limit: accept it only if it is already complete.
+            try:
+                load_report_payload(full_text=text, retry_json=lambda *_args: None)
+                return None
+            except ValueError:
+                return TRUNCATED_MESSAGE
+        if stop == "truncated":
+            return TRUNCATED_MESSAGE
+        if stop == "complete":
+            return CONTINUE_MESSAGE
+        return INTERRUPTED_MESSAGE.format(stop_reason=stop)
+
+    # -- finalization ---------------------------------------------------------
+
+    def _request_final(self, prompt: str, transcript: list[Turn], instruction: str) -> str:
+        """One more turn of the run's own conversation, asking for text only.
+
+        Tools stay advertised (providers reject a transcript containing tool calls
+        without tool definitions), but any call is answered with a refusal instead
+        of being run.
+        """
+        _append_user_text(transcript, instruction)
+        evict_old_tool_results(transcript)
+        response = self.backend.generate(
+            system=prompt,
+            transcript=transcript,
+            tools=self.tool_definitions,
+            max_tokens=self._max_tokens,
+            on_retry=lambda m: _emit(self.action_logger, m),
+        )
+        transcript.append(Turn(role="assistant", text=response.text, tool_calls=response.tool_calls))
+        if response.tool_calls:
+            _emit(
+                self.action_logger,
+                f"Finalization: refused {len(response.tool_calls)} tool call(s); tools are disabled",
+            )
+            transcript.append(
+                Turn(
+                    role="user",
+                    tool_results=[
+                        ToolResult(call_id=call.id, name=call.name, content=TOOLS_DISABLED_RESULT)
+                        for call in response.tool_calls
+                    ],
+                )
+            )
+        return response.text or ""
+
+    def _finalize_report(
+        self, prompt: str, transcript: list[Turn], last_text: str
+    ) -> tuple[Optional[dict[str, Any]], str]:
+        """Get a valid report payload from the run's conversation, or say why not.
+
+        Both the request for a missing report and the repair of an invalid one
+        continue the run's own transcript, so the model answers from its gathered
+        evidence. (The old repair started a fresh three-turn conversation with no
+        evidence at all, which invited an invented verdict.)
+        """
+        text = last_text or ""
+        try:
+            attempts = 0
+            while not looks_like_report(text):
+                if attempts >= _MAX_FINALIZE_ATTEMPTS:
+                    return None, "the model did not output a <repro_report> block"
+                attempts += 1
+                _emit(
+                    self.action_logger,
+                    f"Requesting the final report ({attempts}/{_MAX_FINALIZE_ATTEMPTS})",
+                )
+                text = self._request_final(prompt, transcript, FINALIZE_MESSAGE)
+
+            def _retry(_candidate: str, issue: Optional[str], attempt: int) -> Optional[str]:
+                _emit(self.action_logger, f"Repair attempt {attempt}: requesting corrected report JSON")
+                reply = self._request_final(
+                    prompt,
+                    transcript,
+                    f"Repair attempt {attempt} of {MAX_REPAIR_ATTEMPTS}.\n{repair_prompt(issue)}",
+                )
+                return reply or "(no report in this reply)"
+
+            return load_report_payload(full_text=text, retry_json=_retry), ""
+        except ValueError as exc:
+            return None, str(exc).splitlines()[0].rstrip(".")
+        except Exception as exc:  # noqa: BLE001 - a failed final request must not lose the run
+            return None, f"requesting the final report failed: {exc}"
+
+    def _fallback_report(
+        self,
+        *,
+        mode: str,
+        pdf_source: str,
+        paper_title: str,
+        tool_trace: list[dict],
+        reason: str,
+    ) -> ReproReport:
+        """An honest "inconclusive" report built only from the recorded evidence."""
+        execution_log = extract_execution_log(tool_trace)
+        return ReproReport(
+            mode="reproduce_deep" if mode == "reproduce_deep" else "reproduce",
+            paper=PaperInfo(title=paper_title or "(unknown title)", source=pdf_source),
+            overall_verdict="inconclusive",
+            confidence="low",
+            summary=(
+                "The agent did not produce a final report, so no verdict was reached. "
+                f"This report records the evidence it gathered ({len(execution_log)} command(s) "
+                "in the execution log); re-run with --resume to retry the final report."
+            ),
+            blockers=[
+                f"The agent did not produce a parseable final report ({reason}); "
+                "the verdict is inconclusive by default."
+            ],
+            tool_trace=_strip_outputs(tool_trace),
+            execution_log=execution_log,
+            timestamp=_utcnow(),
+            agent_model=self.model,
+        )
 
     # -- internals ----------------------------------------------------------
 
@@ -441,6 +869,13 @@ class ReproAgent:
                     f"Resuming from checkpoint at iteration {checkpoint.iteration} "
                     f"({len(checkpoint.tool_trace)} tool calls so far)",
                 )
+                # The VM budget is per run: commands that already ran before the
+                # crash still count, or a resumed run would get a fresh budget.
+                steps_used = _vm_steps_used(checkpoint.tool_trace)
+                try:
+                    session.vm.restore_steps_used(steps_used)
+                except Exception:  # noqa: BLE001 - a custom session may not track steps
+                    pass
                 # The restored transcript embeds the sub-agent prep only as
                 # prose; the structured prep (paper summary, repo backfill,
                 # claims) is restored from the checkpoint so _merge_prep still
@@ -606,8 +1041,11 @@ class ReproAgent:
         if repository.get("license_spdx") and not report.repository.license_spdx:
             report.repository.license_spdx = repository["license_spdx"]
 
+        context = _title_tokens(report.paper.title)
         for claim in prep.get("claims") or []:
-            if claim not in report.paper_claims:
+            # The main agent often restates an extracted claim in its own words;
+            # a near-duplicate would be adjudicated (and listed) twice.
+            if not any(_claims_match(claim, existing, context) for existing in report.paper_claims):
                 report.paper_claims.append(claim)
 
         env_plan = prep.get("environment_plan") or {}
@@ -626,32 +1064,56 @@ class ReproAgent:
     # -- post-loop review sub-agents ---------------------------------------
 
     def _review(
-        self, session: ReproToolSession, report: ReproReport, mode: str, tool_trace: list[dict]
+        self,
+        session: ReproToolSession,
+        report: ReproReport,
+        mode: str,
+        tool_trace: list[dict],
+        *,
+        workdir: str = "",
     ) -> ReproReport:
         """Refine the finished report: per-claim verification (deep), integrity audit, critic."""
-        if mode == "reproduce_deep" and report.paper_claims:
+        if mode == "reproduce_deep" and (report.paper_claims or report.claim_verdicts):
             report = self._verify_claims(session, report, tool_trace)
+            # The adjudicated claims bound the overall verdict: "reproducible"
+            # cannot stand on claims that were not reproduced or never exercised.
+            note = _cap_verdict_to_claims(report)
+            if note:
+                report.self_critique.append(note)
+                _emit(self.action_logger, note)
         # Adversarial audit runs before the critic so a flagged trick (e.g. hardcoded
         # results) is visible in the report JSON the critic reviews and can downgrade on.
-        report = self._audit_integrity(session, report, tool_trace)
+        report = self._audit_integrity(session, report, tool_trace, workdir=workdir)
         report = self._critique(session, report, tool_trace)
         return report
 
     def _audit_integrity(
-        self, session: ReproToolSession, report: ReproReport, tool_trace: list[dict]
+        self,
+        session: ReproToolSession,
+        report: ReproReport,
+        tool_trace: list[dict],
+        *,
+        workdir: str = "",
     ) -> ReproReport:
         """Adversarial 'unspoken tricks' audit; record its concerns on the report."""
         claims = list(report.paper_claims)
         if not claims and report.paper_summary:
             claims = list(report.paper_summary.key_results)
         env_plan = report.environment_plan.model_dump() if report.environment_plan else None
+        # The auditor inspects the workspace with real commands; when the main
+        # loop spent the whole budget it would otherwise be refused every one.
+        try:
+            session.vm.ensure_remaining_steps(_AUDIT_STEP_ALLOWANCE)
+        except Exception:  # noqa: BLE001 - a custom session may not track steps
+            pass
         result = audit_integrity(
             self.backend,
             session,
             repo_url=report.repository.url or "",
             claims=claims,
-            evidence_digest=_evidence_digest(report),
+            evidence_digest=_evidence_digest(report, tool_trace),
             environment_plan=env_plan,
+            workdir=workdir,
             tool_trace=tool_trace,
             action_logger=self.action_logger,
         )
@@ -674,27 +1136,59 @@ class ReproAgent:
     ) -> ReproReport:
         """Fan out one focused adjudicator per claim over the gathered evidence."""
         claims = list(report.paper_claims)
-        digest = _evidence_digest(report)
-        # Structured priors (the main agent's own verdicts) keyed by normalized
-        # claim text, so an adjudicator that fails to answer cannot erase them.
-        prior_by_key = {_claim_key(v.claim): v for v in report.claim_verdicts}
-        prior_str_by_key = {
-            _claim_key(v.claim): f"status={v.status}; evidence={'; '.join(v.evidence[:4])}; notes={v.notes}"
-            for v in report.claim_verdicts
-        }
+        # Structured priors (the main agent's own verdicts), matched to claims
+        # paraphrase-tolerantly, so an adjudicator that fails to answer cannot
+        # erase them. A verdict for a claim missing from paper_claims is
+        # adjudicated as a claim of its own instead of being silently dropped.
+        priors: list[Optional[ClaimVerdict]] = [None] * len(claims)
+        context = _title_tokens(report.paper.title)
+        # Exact restatements are assigned first, so a paraphrase match cannot
+        # take a claim that another verdict names word for word.
+        unmatched: list[ClaimVerdict] = []
+        for verdict in report.claim_verdicts:
+            index = next(
+                (i for i, claim in enumerate(claims)
+                 if priors[i] is None and _claim_key(claim) == _claim_key(verdict.claim)),
+                None,
+            )
+            if index is None:
+                unmatched.append(verdict)
+            else:
+                priors[index] = verdict
+        for verdict in unmatched:
+            index = next(
+                (i for i, claim in enumerate(claims)
+                 if priors[i] is None and _claims_match(claim, verdict.claim, context)),
+                None,
+            )
+            if index is None:
+                claims.append(verdict.claim)
+                priors.append(verdict)
+                report.paper_claims.append(verdict.claim)
+            else:
+                priors[index] = verdict
+        digest = _evidence_digest(report, tool_trace)
         _emit(self.action_logger, f"Verifying {len(claims)} claim(s) with per-claim adjudicators")
         traces: list[list[dict]] = [[] for _ in claims]
+
+        def _prior_text(prior: Optional[ClaimVerdict]) -> str:
+            if prior is None:
+                return ""
+            return (
+                f"status={prior.status}; evidence={'; '.join(prior.evidence[:4])}; "
+                f"notes={prior.notes}"
+            )
 
         def _one(index: int) -> dict:
             return verify_claim(
                 self.backend, session, claim=claims[index], evidence_digest=digest,
-                prior=prior_str_by_key.get(_claim_key(claims[index]), ""),
+                prior=_prior_text(priors[index]),
                 tool_trace=traces[index], action_logger=self.action_logger,
             )
 
         # Read-only, so parallel unless request spacing is configured (same rule
         # as the prep sub-agents).
-        if _configured_request_interval(self.backend) <= 0:
+        if _configured_request_interval(self.backend) <= 0 and len(claims) > 1:
             with ThreadPoolExecutor(max_workers=min(4, len(claims))) as pool:
                 results = list(pool.map(_one, range(len(claims))))
         else:
@@ -712,7 +1206,7 @@ class ReproAgent:
         preserved = 0
         for index, result in enumerate(results):
             unresolved = result.pop("_unresolved", False)
-            prior = prior_by_key.get(_claim_key(claims[index]))
+            prior = priors[index]
             if unresolved and prior is not None and _has_signal(prior):
                 # Kept the main run's own grade because independent per-claim
                 # verification could not conclude; mark it so the critic/reader
@@ -732,16 +1226,25 @@ class ReproAgent:
     def _critique(
         self, session: ReproToolSession, report: ReproReport, tool_trace: list[dict]
     ) -> ReproReport:
-        """Independent honesty/completeness review; folds concerns in and can downgrade."""
-        from paper_agent.report import format_json  # local import avoids a cycle at import time
+        """Independent honesty/completeness review; folds concerns in and can downgrade.
 
+        The critic gets the report without its bulky provenance (the full tool
+        trace and execution log used to fill the prompt's size cap, so the
+        verdict, claims and blockers never reached it) plus a compact digest of
+        the executed commands and their output.
+        """
+        compact = report.model_dump(mode="json", exclude={"tool_trace", "execution_log"})
         crit = critique_report(
-            self.backend, session, report_json=format_json(report),
+            self.backend, session,
+            report_json=json.dumps(compact, indent=2, ensure_ascii=False),
+            evidence_digest=_evidence_digest(report, tool_trace, max_chars=10000),
             tool_trace=tool_trace, action_logger=self.action_logger,
         )
         if not crit:
             return report
-        report.self_critique = crit.get("concerns", [])
+        for concern in crit.get("concerns", []):
+            if concern not in report.self_critique:
+                report.self_critique.append(concern)
         if crit.get("overstated"):
             suggested_verdict = crit.get("suggested_verdict")
             if suggested_verdict and _VERDICT_RANK.get(suggested_verdict, 99) < _VERDICT_RANK.get(
@@ -800,36 +1303,3 @@ class ReproAgent:
             )
             results.append(ToolResult(call_id=call.id, name=call.name, content=result_str))
         return results
-
-    def _parse_report(
-        self, last_text: str, mode: str, pdf_source: str, tool_trace: list[dict]
-    ) -> ReproReport:
-        raw = load_report_payload(
-            full_text=last_text,
-            retry_json=self._make_retry(mode),
-        )
-        return build_report(
-            raw=raw, mode=mode, pdf_source=pdf_source, tool_trace=tool_trace, model=self.model
-        )
-
-    def _make_retry(self, mode: str) -> Callable[[str, Optional[str], int], Optional[str]]:
-        def _retry(candidate_text: str, parse_error: Optional[str], attempt: int) -> Optional[str]:
-            _emit(self.action_logger, f"Repair attempt {attempt}: requesting corrected report JSON")
-            transcript = [
-                Turn(role="user", text="Produce the final <repro_report> JSON for this run."),
-                Turn(role="assistant", text=candidate_text.strip() or "(no textual response)"),
-                Turn(
-                    role="user",
-                    text=f"Repair attempt {attempt} of {MAX_REPAIR_ATTEMPTS}.\n{repair_prompt(parse_error)}",
-                ),
-            ]
-            response = self.backend.generate(
-                system=system_prompt(mode),
-                transcript=transcript,
-                tools=[],
-                max_tokens=min(_REPAIR_MAX_TOKENS, self._max_tokens),
-                on_retry=lambda m: _emit(self.action_logger, m),
-            )
-            return extract_report_json(response.text)
-
-        return _retry

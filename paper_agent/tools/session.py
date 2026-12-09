@@ -36,8 +36,11 @@ class ReproToolSession:
         *,
         pdf_path: str,
         vm_context: Optional[VMContext] = None,
+        workdir: Optional[str] = None,
     ) -> None:
-        self.vm = VMExecutor(vm_context)
+        # Commands run in the run's workspace unless the model names a cwd: the
+        # local workspace path in local mode, a remote path (~/repro_workspace) over SSH.
+        self.vm = VMExecutor(vm_context, default_cwd=workdir)
         self._pdf_path = pdf_path
         self._registry = {
             "read_local_pdf": self._read_local_pdf,

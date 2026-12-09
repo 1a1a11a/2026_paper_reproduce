@@ -33,12 +33,12 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse, parse_qs
 
 REPO = Path(__file__).resolve().parent
 PY = os.environ.get("REPRO_PYTHON", sys.executable)
 RUNS_DIR = REPO / "repro_workspace" / "dashboard"
-RUNS_DIR.mkdir(parents=True, exist_ok=True)
 
 STAGES = ["Summarize", "Find repo", "Inspect env", "Reproduce loop", "Report"]
 VERDICT_COLOR = {
@@ -269,25 +269,30 @@ def parse_progress(rec: dict) -> dict:
 
 # --- run lifecycle -------------------------------------------------------
 def start_run(params: dict) -> dict:
-    pdf = params.get("pdf", "").strip()
+    pdf = str(params.get("pdf") or "").strip()
     if not pdf:
         return {"error": "no PDF provided"}
-    mode = params.get("mode", "reproduce")
-    model = (params.get("model") or DEFAULT_MODEL).strip()
+    mode = str(params.get("mode") or "reproduce")
+    if mode not in ("reproduce", "reproduce-deep"):
+        return {"error": f"unknown mode: {mode}"}
+    model = str(params.get("model") or DEFAULT_MODEL).strip()
     execution = params.get("execution", "local")
     try:
-        step_budget = str(int(params.get("step_budget", 25)))
-        max_iter = str(int(params.get("max_iterations", 40)))
+        step_budget = int(params.get("step_budget", 25))
+        max_iter = int(params.get("max_iterations", 40))
     except (TypeError, ValueError):
         return {"error": "budgets must be integers"}
+    if step_budget < 1 or max_iter < 1:
+        return {"error": "budgets must be at least 1"}
 
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(tz=timezone.utc).strftime("%H%M%S")
     rid = re.sub(r"[^A-Za-z0-9_.-]", "", f"{Path(pdf).stem[:22]}_{ts}".replace(" ", "_"))
     out_md = RUNS_DIR / f"{rid}.md"
 
-    cmd = [PY, "repro_cli.py", "run", "--pdf", pdf, "--mode", mode,
+    cmd = [PY, "repro_cli.py", "run", f"--pdf={pdf}", f"--mode={mode}",
            "--workdir", str(RUNS_DIR / f"{rid}_ws"),
-           "--step-budget", step_budget, "--max-iterations", max_iter,
+           "--step-budget", str(step_budget), "--max-iterations", str(max_iter),
            "-o", str(out_md)]
     if execution == "local":
         cmd += ["--vm-host", "local"]          # force local; ignore .env VM_*
@@ -342,6 +347,60 @@ def all_status() -> list[dict]:
     return [parse_progress(r) for r in recs]
 
 
+# --- request guards ------------------------------------------------------
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+_REPORT_TYPES = {
+    "md": "text/plain; charset=utf-8",
+    "json": "application/json",
+    "pdf": "application/pdf",
+}
+
+
+def _hostname(netloc: str) -> str:
+    netloc = (netloc or "").strip().lower()
+    if netloc.startswith("["):  # [::1]:8765
+        end = netloc.find("]")
+        return netloc[: end + 1] if end != -1 else netloc
+    return netloc.rsplit(":", 1)[0] if ":" in netloc else netloc
+
+
+def trusted_host(headers) -> bool:
+    """DNS-rebinding guard: serve only requests addressed to the loopback name.
+
+    A page on attacker.example that re-resolves its name to 127.0.0.1 is
+    same-origin with itself, so the browser would let it read run status and
+    reports; its requests still carry ``Host: attacker.example``.
+    """
+    return _hostname(headers.get("Host") or "") in _LOCAL_HOSTS
+
+
+def trusted_post(headers) -> bool:
+    """Only the dashboard's own page may start or stop runs.
+
+    Any website can make the browser send a "simple" cross-site POST (e.g.
+    ``text/plain``, no preflight) to 127.0.0.1, which used to launch runs that
+    execute code on this machine. Requiring ``application/json`` forces a CORS
+    preflight this server never approves, and an Origin, when sent, must be
+    this server itself.
+    """
+    if not trusted_host(headers):
+        return False
+    origin = headers.get("Origin")
+    if origin is not None:
+        host = (headers.get("Host") or "").strip().lower()
+        if origin.strip().lower() == "null" or urlparse(origin).netloc.lower() != host:
+            return False
+    content_type = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    return content_type == "application/json"
+
+
+def report_path(rec: dict, fmt: str) -> Optional[Path]:
+    """The run's report file in a whitelisted format (never the checkpoint/log)."""
+    if fmt not in _REPORT_TYPES:
+        return None
+    return Path(rec["out"]).with_suffix("." + fmt)
+
+
 # --- HTTP handler --------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -359,6 +418,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not trusted_host(self.headers):
+            self._send(403, {"error": "forbidden"}); return
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
@@ -376,19 +437,27 @@ class Handler(BaseHTTPRequestHandler):
                 rec = _runs.get(rid)
             if not rec:
                 self._send(404, {"error": "no run"}); return
-            fp = Path(rec["out"]).with_suffix("." + fmt)
+            fp = report_path(rec, fmt)
+            if fp is None:
+                self._send(400, {"error": "unknown report format"}); return
             if not fp.exists():
                 self._send(404, {"error": "not ready"}); return
-            ctype = {"md": "text/plain; charset=utf-8", "json": "application/json",
-                     "pdf": "application/pdf"}.get(fmt, "text/plain")
-            self._send(200, fp.read_bytes(), ctype)
+            self._send(200, fp.read_bytes(), _REPORT_TYPES[fmt])
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if not trusted_post(self.headers):
+            self._send(403, {"error": "forbidden: requests must come from the dashboard page"})
+            return
         u = urlparse(self.path)
-        n = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(n) or "{}") if n else {}
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            body = json.loads(self.rfile.read(n) or "{}") if n > 0 else {}
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, {"error": "invalid JSON body"}); return
+        if not isinstance(body, dict):
+            self._send(400, {"error": "JSON body must be an object"}); return
         if u.path == "/api/run":
             self._send(200, start_run(body))
         elif u.path == "/api/stop":
@@ -490,11 +559,11 @@ $("#go").onclick=async()=>{
   $("#hint").textContent="launching…";
   const body={pdf,mode:$("#mode").value,model:$("#model").value,execution:$("#execution").value,
     step_budget:+$("#step").value,max_iterations:+$("#iter").value};
-  const r=await (await fetch("/api/run",{method:"POST",body:JSON.stringify(body)})).json();
+  const r=await (await fetch("/api/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
   $("#hint").textContent=r.id?("started "+r.id):("error: "+(r.error||"?"));
   tick();
 };
-async function stop(id){await fetch("/api/stop",{method:"POST",body:JSON.stringify({id})});tick();}
+async function stop(id){await fetch("/api/stop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id})});tick();}
 function stageBar(stage,status){return '<div class="stages">'+STAGES.map((s,i)=>{
   let c="st";if(i<stage)c="st done";else if(i==stage&&status=="RUNNING")c="st active";else if(status=="DONE")c="st done";
   return `<div class="${c}"><span class="dot"></span>${s}</div>`;}).join('<div class="conn"></div>')+'</div>';}
@@ -569,6 +638,7 @@ def main() -> None:
                     help="Directory scanned for the PDF dropdown (default: ~/Downloads).")
     args = ap.parse_args()
     PDF_DIR = args.pdf_dir
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
 
     port = _free_port(args.port)
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)

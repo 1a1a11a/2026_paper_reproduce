@@ -56,6 +56,46 @@ def is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+# Server-side and network failures that are worth retrying: overload (Anthropic
+# 529), gateway/server errors, request timeouts, and dropped connections.
+_TRANSIENT_STATUS_CODES = {408, 500, 502, 503, 504, 520, 522, 524, 529}
+_TRANSIENT_CLASS_NAMES = {
+    "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError",
+    "OverloadedError", "ServerError", "ConnectError", "ConnectTimeout", "ReadTimeout",
+    "ReadError", "WriteError", "WriteTimeout", "PoolTimeout", "RemoteProtocolError",
+    "ServiceUnavailable", "DeadlineExceeded",
+}
+_TRANSIENT_MESSAGE_RE = re.compile(
+    r"(?i)overloaded|server disconnected|connection (?:reset|aborted|error|refused)"
+    r"|upstream connect error|reset before headers|temporarily unavailable"
+    r"|service unavailable|bad gateway|gateway time-?out|internal server error"
+    r"|error code: 5\d\d"
+)
+
+
+def _status_code(exc: Exception) -> Optional[int]:
+    for source in (exc, getattr(exc, "response", None)):
+        for attr in ("status_code", "code", "status"):
+            value = getattr(source, attr, None)
+            if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+                return value
+    return None
+
+
+def is_transient_error(exc: Exception) -> bool:
+    """Whether a failed LLM call is a temporary server/network problem worth retrying.
+
+    Client errors (bad request, auth, not found) are permanent: retrying them
+    only delays the failure. Rate limits are handled by ``is_rate_limit_error``.
+    """
+    status = _status_code(exc)
+    if status is not None:
+        return status in _TRANSIENT_STATUS_CODES
+    if any(cls.__name__ in _TRANSIENT_CLASS_NAMES for cls in type(exc).__mro__):
+        return True
+    return bool(_TRANSIENT_MESSAGE_RE.search(str(exc)))
+
+
 def compute_delay_seconds(
     exc: Exception,
     attempt: int,
@@ -157,9 +197,11 @@ def _parse_retry_delay_seconds(value: object) -> Optional[float]:
 class RateLimitPolicy:
     """Retry-with-backoff + minimum request spacing, shared by every backend.
 
-    ``call`` runs a thunk, retrying only on rate-limit errors (never on other
-    failures — those surface immediately). ``on_retry`` is invoked with a
-    human-readable message before each sleep so the caller can log it.
+    ``call`` runs a thunk, retrying rate-limit errors (``<PREFIX>_RATE_LIMIT_RETRIES``)
+    and transient server/network failures such as overload or a dropped
+    connection (``<PREFIX>_TRANSIENT_RETRIES``), each with its own budget. Other
+    failures surface immediately. ``on_retry`` is invoked with a human-readable
+    message before each sleep so the caller can log it.
     """
 
     def __init__(
@@ -170,8 +212,12 @@ class RateLimitPolicy:
         default_base_delay: float = 5.0,
         default_max_delay: float = 90.0,
         default_interval: float = 0.0,
+        default_transient_retries: int = 4,
     ) -> None:
         self.retries = read_int_env(f"{prefix}_RATE_LIMIT_RETRIES", default_retries, minimum=0)
+        self.transient_retries = read_int_env(
+            f"{prefix}_TRANSIENT_RETRIES", default_transient_retries, minimum=0
+        )
         self.base_delay = read_float_env(
             f"{prefix}_RETRY_BASE_DELAY_SECONDS", default_base_delay, minimum=0.0
         )
@@ -196,9 +242,9 @@ class RateLimitPolicy:
             time.sleep(remaining)
 
     def call(self, fn: Callable[[], object], *, on_retry: Optional[Callable[[str], None]] = None):
-        # Every iteration either returns or raises (the final attempt always
-        # re-raises), so the loop cannot fall through.
-        for attempt in range(self.retries + 1):
+        rate_attempts = 0
+        transient_attempts = 0
+        while True:
             self._wait_for_slot(on_retry)
             try:
                 result = fn()
@@ -206,17 +252,37 @@ class RateLimitPolicy:
                 return result
             except Exception as exc:
                 self._last_finished_at = time.monotonic()
-                if attempt >= self.retries or not is_rate_limit_error(exc):
-                    raise
-                delay = compute_delay_seconds(
-                    exc,
-                    attempt,
-                    base_delay_seconds=self.base_delay,
-                    max_delay_seconds=self.max_delay,
-                )
-                if on_retry:
-                    on_retry(
-                        f"{self._label} rate limit encountered; retrying in {delay:.1f}s "
-                        f"(attempt {attempt + 1}/{self.retries + 1})"
+                if is_rate_limit_error(exc):
+                    if rate_attempts >= self.retries:
+                        raise
+                    delay = compute_delay_seconds(
+                        exc,
+                        rate_attempts,
+                        base_delay_seconds=self.base_delay,
+                        max_delay_seconds=self.max_delay,
                     )
+                    message = (
+                        f"{self._label} rate limit encountered; retrying in {delay:.1f}s "
+                        f"(attempt {rate_attempts + 1}/{self.retries + 1})"
+                    )
+                    rate_attempts += 1
+                elif is_transient_error(exc):
+                    if transient_attempts >= self.transient_retries:
+                        raise
+                    delay = compute_delay_seconds(
+                        exc,
+                        transient_attempts,
+                        base_delay_seconds=self.base_delay,
+                        max_delay_seconds=self.max_delay,
+                    )
+                    detail = " ".join(str(exc).split())[:120] or type(exc).__name__
+                    message = (
+                        f"{self._label} transient error ({detail}); retrying in {delay:.1f}s "
+                        f"(retry {transient_attempts + 1}/{self.transient_retries})"
+                    )
+                    transient_attempts += 1
+                else:
+                    raise
+                if on_retry:
+                    on_retry(message)
                 time.sleep(delay)

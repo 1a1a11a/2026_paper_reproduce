@@ -426,6 +426,7 @@ def extract_execution_log(tool_trace: list[dict]) -> list[CommandLogEntry]:
                     ),
                     success=output.get("success", False),
                     step_number=output.get("step_number", 0),
+                    source=str(entry.get("subagent") or ""),
                 )
             )
         except Exception:

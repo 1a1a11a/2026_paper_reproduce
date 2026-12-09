@@ -23,6 +23,8 @@ class CommandLogEntry(BaseModel):
     timestamp: datetime
     success: bool
     step_number: int
+    # Which sub-agent ran the command ("" = the main loop), e.g. "audit_integrity".
+    source: str = ""
 
 
 class PaperSummary(BaseModel):

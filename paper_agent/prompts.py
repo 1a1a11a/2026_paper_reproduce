@@ -316,8 +316,10 @@ def build_initial_message(
         "",
         "**Execution environment:** an environment is configured for this run. Call `vm_connect()` "
         "with no arguments to use it (local machine by default).",
-        f"**Working directory:** clone repositories and write outputs under `{workdir}`.",
-        f"**Command budget:** about {step_budget} commands — spend them on the paper's main claims first.",
+        f"**Working directory:** clone repositories and write outputs under `{workdir}` — commands "
+        "run there by default, and relative paths (cwd, vm_read_file) resolve inside it.",
+        f"**Command budget:** {step_budget} commands for the whole run (reconnecting does not reset "
+        "it) — spend them on the paper's main claims first.",
     ]
 
     if repo_hint:
@@ -363,4 +365,39 @@ WRAP_UP_MESSAGE = (
     "You are running low on remaining steps. Stop investigating now. If the execution environment is "
     "still connected, call vm_disconnect. Then synthesize everything you have gathered and output the "
     "final <repro_report> JSON. Do not start any new experiments."
+)
+
+FINALIZE_MESSAGE = (
+    "This run has reached its limit, so tool calls are now disabled. Using ONLY the evidence gathered "
+    "above, output the final <repro_report> JSON block now. Do not invent results you did not "
+    "observe: record experiments you could not run as blockers and their claims as not_attempted."
+)
+
+BUDGET_EXHAUSTED_MESSAGE = (
+    "The command budget for this run is used up: no more commands can run in the execution "
+    "environment. Stop investigating and output the final <repro_report> JSON now from the evidence "
+    "you already gathered; record what you could not run as blockers and not_attempted claims."
+)
+
+CONTINUE_MESSAGE = (
+    "You stopped without the final <repro_report> block. If the run is complete, output the final "
+    "report now inside <repro_report>...</repro_report>. Otherwise continue by calling the tools you "
+    "need."
+)
+
+INTERRUPTED_MESSAGE = (
+    "Your previous response ended unexpectedly (stop reason: {stop_reason}) without a tool call or "
+    "the final report. Continue: call the tools you need, or, if the run is complete, output the "
+    "final <repro_report> block."
+)
+
+TRUNCATED_MESSAGE = (
+    "Your previous response was cut off at the output length limit. If you were writing the final "
+    "report, output the complete <repro_report> JSON again, more concisely (shorter strings, fewer "
+    "items). Otherwise continue with a shorter response."
+)
+
+TOOLS_DISABLED_RESULT = (
+    '{"error": "Tool calls are disabled: the run is finalizing. Output the final <repro_report> '
+    'JSON now, using only the evidence above."}'
 )
