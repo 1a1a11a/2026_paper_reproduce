@@ -204,7 +204,13 @@ REPRO_TOOL_DEFINITIONS = [
                 "user": {"type": "string", "description": "Optional SSH username."},
                 "key_path": {"type": "string", "description": "Optional SSH private key path (use this OR password)."},
                 "password": {"type": "string", "description": "Optional SSH password (use this OR key_path)."},
-                "step_budget": {"type": "integer", "description": "Maximum number of commands allowed."},
+                "step_budget": {
+                    "type": "integer",
+                    "description": (
+                        "Optional lower command budget. The run's configured budget is a cap that "
+                        "this cannot raise, and commands are counted across reconnects."
+                    ),
+                },
                 "port": {"type": "integer", "description": "SSH port (default 22)."},
             },
             "required": [],
@@ -215,14 +221,19 @@ REPRO_TOOL_DEFINITIONS = [
         "description": (
             "Execute a shell command in the execution environment (clone, install, build, run "
             "experiments). Returns stdout, stderr, exit_code, duration, and success. Every call is a "
-            "numbered step. Use cwd to set the working directory."
+            "numbered step counted against the run's budget. Commands run in the run's workspace "
+            "unless cwd is given; a relative cwd is resolved inside the workspace. Very long output "
+            "keeps its beginning and its end."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to execute."},
                 "cwd": {"type": "string", "description": "Working directory for the command (optional)."},
-                "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (default 300)."},
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Timeout in seconds (default 300, maximum 14400).",
+                },
             },
             "required": ["command"],
         },
@@ -236,7 +247,10 @@ REPRO_TOOL_DEFINITIONS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "remote_path": {"type": "string", "description": "Path to the file."},
+                "remote_path": {
+                    "type": "string",
+                    "description": "Path to the file; a relative path is resolved inside the workspace.",
+                },
                 "max_chars": {"type": "integer", "description": "Maximum characters to return (default 8000)."},
             },
             "required": ["remote_path"],
