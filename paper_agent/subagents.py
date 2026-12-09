@@ -37,7 +37,12 @@ from agent_core.review_parsing import (
     normalize_confidence,
 )
 
-from paper_agent.parsing import extract_tagged_json
+from paper_agent.parsing import (
+    clean_repo_url,
+    extract_tagged_json,
+    normalize_claim_status,
+    normalize_verdict,
+)
 from paper_agent.tools import REPRO_TOOL_DEFINITIONS
 from paper_agent.tools.session import ReproToolSession
 
@@ -70,15 +75,31 @@ def _tools_by_name(names: list[str]) -> list[dict]:
 
 
 def _parse_tag(text: str, tag: str) -> dict[str, Any]:
-    """Extract and json-load a ``<tag>`` block; return {} on any failure."""
-    raw = extract_tagged_json(text, tag)
+    """Extract and json-load a ``<tag>`` block; return {} on any failure.
+
+    Tolerates a prose mention of the tag before the real block, a Markdown code
+    fence and trailing commas (see :func:`extract_tagged_json`).
+    """
+    raw = extract_tagged_json(text or "", tag)
     if not raw:
         return {}
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except ValueError:
         return {}
     return data if isinstance(data, dict) else {"_list": data}
+
+
+_DEFAULT_FINAL_PROMPT = (
+    "You have used all of your tool calls. Do not call any more tools. Based on what you have "
+    "gathered so far, output your final answer now in the exact tagged-JSON format your "
+    "instructions require."
+)
+_TRUNCATED_PROMPT = (
+    "Your reply was cut off by the output length limit before it was complete. Output the "
+    "complete final tagged-JSON block again, more concisely (shorter strings, fewer items), and "
+    "nothing else."
+)
 
 
 def run_tool_subagent(
@@ -92,31 +113,52 @@ def run_tool_subagent(
     label: str,
     max_iterations: int = _SUB_MAX_ITERATIONS,
     action_logger: Optional[Callable[[str], None]] = None,
+    final_prompt: Optional[str] = None,
 ) -> str:
     """Run a bounded tool loop restricted to ``allowed_tools``; return final text.
 
     Tool calls the sub-agent is not allowed to make are answered with an error so it
     self-corrects rather than escaping its remit. Each real tool call is appended to
     ``tool_trace`` (tagged with ``subagent=label``) so it shows in the report timeline.
+
+    If the sub-agent is still calling tools when its iterations run out, one more
+    turn delivers the last tool results together with ``final_prompt`` and asks for
+    the answer; tool calls in that turn are not run. Without it, everything the
+    sub-agent had gathered was silently lost.
     """
     transcript: list[Turn] = [Turn(role="user", text=user)]
     tools = _tools_by_name(allowed_tools)
     allowed = set(allowed_tools)
     last_text = ""
+    best_text = ""
+    truncation_retried = False
+    pending_results: Optional[list[ToolResult]] = None
 
-    for _ in range(max_iterations):
-        response = backend.generate(
+    def _generate() -> Any:
+        return backend.generate(
             system=system,
             transcript=transcript,
             tools=tools,
             max_tokens=_SUB_MAX_TOKENS,
             on_retry=lambda m: _emit(action_logger, m),
         )
-        last_text = response.text
+
+    for _ in range(max(1, int(max_iterations))):
+        response = _generate()
+        last_text = response.text or ""
+        if last_text.strip():
+            best_text = last_text
         transcript.append(
             Turn(role="assistant", text=response.text, tool_calls=response.tool_calls)
         )
+        pending_results = None
         if not response.tool_calls:
+            if response.stop_reason == "truncated" and not truncation_retried:
+                # A long block cut off at the output cap parses as nothing; ask
+                # once for a complete, more concise one.
+                truncation_retried = True
+                transcript.append(Turn(role="user", text=_TRUNCATED_PROMPT))
+                continue
             break
 
         results: list[ToolResult] = []
@@ -150,9 +192,28 @@ def run_tool_subagent(
                         }
                     )
             results.append(ToolResult(call_id=call.id, name=call.name, content=out))
+        pending_results = results
         transcript.append(Turn(role="user", tool_results=results))
 
-    return last_text
+    if pending_results is None:
+        return last_text
+
+    # Out of iterations while still using tools: deliver the last results with
+    # the finalization request in the same turn, and accept only text back.
+    _emit(action_logger, f"Sub-agent {label}: tool budget used up; asking for its final answer")
+    transcript[-1] = Turn(
+        role="user", text=final_prompt or _DEFAULT_FINAL_PROMPT, tool_results=pending_results
+    )
+    final = _generate()
+    final_text = final.text or ""
+    return final_text if final_text.strip() else best_text
+
+
+def _final_prompt(tag: str) -> str:
+    return (
+        f"You have used all of your tool calls. Do not call any more tools. Based on what you "
+        f"have gathered so far, output the <{tag}> JSON block now — it is the only thing to say."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +256,7 @@ def summarize_paper(
             backend, session, system=_SUMMARY_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
             label="summarize_paper", action_logger=action_logger,
+            final_prompt=_final_prompt("paper_summary"),
         )
     except Exception as exc:  # noqa: BLE001 - degrade, never block the run
         _emit(action_logger, f"Sub-agent summarize_paper failed: {exc}")
@@ -299,19 +361,20 @@ def find_repository(
             ],
             tool_trace=tool_trace, label="find_repository",
             max_iterations=14, action_logger=action_logger,
+            final_prompt=_final_prompt("repository"),
         )
     except Exception as exc:  # noqa: BLE001
         _emit(action_logger, f"Sub-agent find_repository failed: {exc}")
         return {"url": None, "found_via": "", "license_spdx": None, "evidence": []}
 
     data = _parse_tag(text, "repository")
-    url = coerce_text(data.get("url"))
-    if not url or url.lower() in {"null", "none", "n/a"}:
-        url = None
+    # Models write "not found", "N/A - no repository" or a sentence into the url
+    # field; only a real URL may seed the main run (which would try to clone it).
+    url = clean_repo_url(data.get("url"))
     spdx = coerce_text(data.get("license_spdx"))
     repo = {
         "url": url,
-        "found_via": coerce_text(data.get("found_via")) or ("not found" if url is None else ""),
+        "found_via": "not found" if url is None else coerce_text(data.get("found_via")),
         "license_spdx": spdx if spdx and spdx.lower() not in {"null", "none", "n/a"} else None,
         "confidence": coerce_text(data.get("confidence")),
         "evidence": coerce_string_list(data.get("evidence")),
@@ -360,6 +423,7 @@ def extract_claims(
             backend, session, system=_CLAIMS_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
             label="extract_claims", action_logger=action_logger,
+            final_prompt=_final_prompt("claims"),
         )
     except Exception as exc:  # noqa: BLE001
         _emit(action_logger, f"Sub-agent extract_claims failed: {exc}")
@@ -367,8 +431,37 @@ def extract_claims(
 
     data = _parse_tag(text, "claims")
     raw_claims = data.get("claims", data.get("_list", []))
-    claims = coerce_string_list(raw_claims)
+    claims = _clean_claims(raw_claims)
     _emit(action_logger, f"Sub-agent: extracted {len(claims)} claim(s)")
+    return claims
+
+
+_MAX_CLAIMS = 12
+_CLAIM_KEYS = ("claim", "statement", "text", "description", "claim_text")
+
+
+def _clean_claims(raw: Any) -> list[str]:
+    """Claim strings from a raw list: dict items read, duplicates dropped, capped.
+
+    Each claim later costs a full adjudicator sub-agent, so a runaway list of 30
+    near-duplicates must not fan out into 30 LLM loops.
+    """
+    items = raw if isinstance(raw, list) else [raw]
+    claims: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, dict):
+            text = next((coerce_text(item.get(k)) for k in _CLAIM_KEYS if coerce_text(item.get(k))), "")
+        else:
+            text = coerce_text(item)
+        text = re.sub(r"\s+", " ", text).strip()
+        key = text.lower()
+        if not text or key in seen:
+            continue
+        seen.add(key)
+        claims.append(text)
+        if len(claims) >= _MAX_CLAIMS:
+            break
     return claims
 
 
@@ -422,6 +515,7 @@ def inspect_environment(
             ],
             tool_trace=tool_trace, label="inspect_environment",
             max_iterations=14, action_logger=action_logger,
+            final_prompt=_final_prompt("environment"),
         )
     except Exception as exc:  # noqa: BLE001
         _emit(action_logger, f"Sub-agent inspect_environment failed: {exc}")
@@ -483,9 +577,13 @@ def _coerce_verdict(data: dict, claim: str) -> Optional[dict[str, Any]]:
     """Normalize a parsed <verdict> block into a claim-verdict dict; None if empty/unparsed."""
     if not data:
         return None
-    status = coerce_text(data.get("status")).lower().replace(" ", "_").replace("-", "_")
-    if status not in {"reproduced", "partially_reproduced", "not_reproduced", "not_attempted"}:
-        status = "not_attempted"
+    # "reproducible", "confirmed", "partially verified", "refuted" are verdicts;
+    # a status that cannot be read at all is NOT — returning None lets the
+    # caller retry and, failing that, keep the main run's own verdict instead of
+    # overwriting it with a fabricated not_attempted.
+    status = normalize_claim_status(data.get("status") or data.get("verdict"), default=None)
+    if status is None:
+        return None
     return {
         "claim": claim,
         "status": status,
@@ -528,6 +626,7 @@ def verify_claim(
             backend, session, system=_VERIFY_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
             label="verify_claim", max_iterations=10, action_logger=action_logger,
+            final_prompt=_final_prompt("verdict"),
         )
         verdict = _coerce_verdict(_parse_tag(text, "verdict"), claim)
         if verdict is None:
@@ -596,12 +695,14 @@ def critique_report(
         return {}
 
     data = _parse_tag(text, "critique")
-    verdicts = {"reproducible", "partially_reproducible", "not_reproducible", "inconclusive"}
-    suggested_verdict = coerce_text(data.get("suggested_verdict")).lower().replace(" ", "_")
+    raw_verdict = coerce_text(data.get("suggested_verdict"))
+    suggested_verdict = normalize_verdict(raw_verdict) if raw_verdict.strip() else ""
+    if suggested_verdict == "inconclusive" and "inconclusive" not in raw_verdict.lower():
+        suggested_verdict = ""  # unreadable suggestion, not a request to downgrade
     result = {
         "concerns": coerce_string_list(data.get("concerns")),
         "overstated": coerce_bool(data.get("overstated", False)),
-        "suggested_verdict": suggested_verdict if suggested_verdict in verdicts else "",
+        "suggested_verdict": suggested_verdict,
         "suggested_confidence": (
             normalize_confidence(data["suggested_confidence"])
             if data.get("suggested_confidence") else ""
@@ -763,6 +864,7 @@ def audit_integrity(
             ],
             tool_trace=tool_trace, label="audit_integrity",
             max_iterations=16, action_logger=action_logger,
+            final_prompt=_final_prompt("integrity"),
         )
     except Exception as exc:  # noqa: BLE001
         _emit(action_logger, f"Sub-agent audit_integrity failed: {exc}")
