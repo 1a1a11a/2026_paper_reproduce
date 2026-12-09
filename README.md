@@ -143,7 +143,7 @@ Gemini and OpenAI-compatible backends (`GEMINI_MAX_OUTPUT_TOKENS`,
 `OPENAI_MAX_COMPLETION_TOKENS`) and 8096 on Anthropic (`ANTHROPIC_MAX_TOKENS`), so a long
 final report is not cut short. If an OpenAI-compatible model rejects that cap, as an older
 model with a 4096-token output limit or a small-context local model does, the request is
-sent again with the cap the server's error names.
+sent again with the largest cap the server's error allows.
 
 If Gemini starts slowing down on a long paper, set `request_interval_seconds` to `2.0`–`5.0`
 and lower `rate_limit_retries` if you prefer to fail fast instead of waiting through repeated
