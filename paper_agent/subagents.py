@@ -859,7 +859,11 @@ def audit_integrity(
         if environment_plan.get("hardware"):
             parts.append(f"Stated hardware: {environment_plan['hardware']}")
     if workdir:
-        parts.append(f"If an execution environment is available, the repo was worked on under: {workdir}")
+        parts.append(
+            f"If an execution environment is available, the repo was worked on under: {workdir}. "
+            "Call vm_connect() before your first command: the main run may have closed its "
+            "connection (its commands still count against the same step budget)."
+        )
     parts.append("\nEvidence the reproduction run gathered (commands and their output):")
     parts.append(evidence_digest or "(no execution evidence was recorded — do static detection)")
     parts.append("\nInvestigate now, then output the <integrity> JSON.")
