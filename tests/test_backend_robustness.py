@@ -139,3 +139,68 @@ def test_openai_missing_tool_call_ids_are_synthesized_and_unique():
 def test_openai_empty_choices_is_a_soft_stop():
     parsed = OpenAIBackend._parse(_openai_response(choices=False))
     assert parsed.text == "" and parsed.tool_calls == [] and parsed.stop_reason == "other"
+
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible: a model that allows fewer output tokens than requested
+# ---------------------------------------------------------------------------
+
+class _BadRequest(Exception):
+    status_code = 400
+
+
+class _Completions:
+    """Rejects any request whose cap exceeds ``limit`` with ``message``."""
+
+    def __init__(self, limit, message):
+        self.limit, self.message = limit, message
+        self.caps: list[int] = []
+
+    def create(self, **kwargs):
+        self.caps.append(kwargs["max_completion_tokens"])
+        if kwargs["max_completion_tokens"] > self.limit:
+            raise _BadRequest(self.message.format(cap=kwargs["max_completion_tokens"]))
+        return _openai_response(content="ok", finish_reason="stop")
+
+
+def _client(completions):
+    return SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+
+def _ask(backend, cap=8192):
+    notes: list[str] = []
+    out = backend.generate(system="s", transcript=[Turn(role="user", text="hi")], tools=[],
+                           max_tokens=cap, on_retry=notes.append)
+    return out, notes
+
+
+def test_openai_lowers_the_cap_to_the_models_output_limit_and_keeps_it():
+    completions = _Completions(4096, "Error code: 400 - max_tokens is too large: {cap}. This model "
+                                     "supports at most 4096 completion tokens, whereas you provided {cap}.")
+    backend = OpenAIBackend(_client(completions), "gpt-4-turbo")
+    out, notes = _ask(backend)
+    assert out.text == "ok"
+    assert completions.caps == [8192, 4096]
+    assert "at most 4096" in notes[0]
+    _ask(backend)  # the model's limit is remembered: no second rejection
+    assert completions.caps == [8192, 4096, 4096]
+
+
+def test_openai_fits_the_cap_into_a_small_context_window():
+    message = ("Error code: 400 - This model's maximum context length is 8192 tokens. However, you "
+               "requested {cap} tokens (2100 in the messages, {cap} in the completion).")
+    completions = _Completions(6092, message)
+    backend = OpenAIBackend(_client(completions), "local-model")
+    out, _ = _ask(backend)
+    assert out.text == "ok" and completions.caps == [8192, 6092]
+    # Room depends on the prompt, so it is worked out again for each request.
+    _ask(backend, cap=8192)
+    assert completions.caps == [8192, 6092, 8192, 6092]
+
+
+def test_openai_other_bad_requests_still_raise():
+    completions = _Completions(0, "Error code: 400 - Invalid 'messages[1].content'")
+    with pytest.raises(_BadRequest):
+        _ask(OpenAIBackend(_client(completions), "gpt-4o"))
+    assert completions.caps == [8192]

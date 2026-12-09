@@ -67,11 +67,11 @@ def _build_agent(max_iterations: int) -> ReproAgent:
     if backend_name == "gemini":
         model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         client = make_gemini_client()
-        max_tokens = int(os.environ.get("GEMINI_MAX_OUTPUT_TOKENS", "2048") or 2048)
+        max_tokens = int(os.environ.get("GEMINI_MAX_OUTPUT_TOKENS", "8192") or 8192)
     elif backend_name == "openai":
         model = os.environ.get("OPENAI_MODEL", "gpt-4o")
         client = make_openai_client()
-        max_tokens = int(os.environ.get("OPENAI_MAX_COMPLETION_TOKENS", "2048") or 2048)
+        max_tokens = int(os.environ.get("OPENAI_MAX_COMPLETION_TOKENS", "8192") or 8192)
     else:
         model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
         client = make_client()

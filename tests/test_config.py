@@ -133,7 +133,7 @@ def test_defaults_from_empty_file(empty_toml: Path):
     assert cfg.vm_port == 22
     assert cfg.vm_step_budget == 50
     assert cfg.gemini_model == "gemini-2.5-flash"
-    assert cfg.gemini_max_output_tokens == 2048
+    assert cfg.gemini_max_output_tokens == 8192
     assert cfg.gemini_request_interval_seconds == 0.0
     assert cfg.gemini_rate_limit_retries == 6
     assert cfg.gemini_retry_base_delay_seconds == 5.0
@@ -204,12 +204,12 @@ def test_invalid_int_falls_back(tmp_path: Path):
     cfg = Config(config_path=cfg_file)
     assert cfg.vm_port == 22
     assert cfg.vm_step_budget == 50
-    assert cfg.openai_max_completion_tokens == 2048
+    assert cfg.openai_max_completion_tokens == 8192
     assert cfg.openai_rate_limit_retries == 6
     assert cfg.openai_request_interval_seconds == 0.0
     assert cfg.openai_retry_base_delay_seconds == 5.0
     assert cfg.openai_retry_max_delay_seconds == 90.0
-    assert cfg.gemini_max_output_tokens == 2048
+    assert cfg.gemini_max_output_tokens == 8192
     assert cfg.gemini_request_interval_seconds == 0.0
     assert cfg.gemini_rate_limit_retries == 6
     assert cfg.gemini_retry_base_delay_seconds == 5.0

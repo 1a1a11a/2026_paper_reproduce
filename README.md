@@ -138,6 +138,13 @@ keys. The OpenAI backend works with OpenAI, Azure OpenAI, vLLM, Ollama, LM Studi
 other OpenAI-compatible endpoint — set `OPENAI_BASE_URL` and `OPENAI_MODEL` for a non-OpenAI
 endpoint (otherwise it defaults to `api.openai.com` + `gpt-4o`).
 
+Each reply, from the main agent and from its sub-agents, may run to 8192 output tokens on
+Gemini and OpenAI-compatible backends (`GEMINI_MAX_OUTPUT_TOKENS`,
+`OPENAI_MAX_COMPLETION_TOKENS`) and 8096 on Anthropic (`ANTHROPIC_MAX_TOKENS`), so a long
+final report is not cut short. If an OpenAI-compatible model rejects that cap, as an older
+model with a 4096-token output limit or a small-context local model does, the request is
+sent again with the cap the server's error names.
+
 If Gemini starts slowing down on a long paper, set `request_interval_seconds` to `2.0`–`5.0`
 and lower `rate_limit_retries` if you prefer to fail fast instead of waiting through repeated
 429s. If your OpenAI-compatible proxy returns HTTP 429 or quota errors, lower

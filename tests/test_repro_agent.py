@@ -252,6 +252,30 @@ class RoutingBackend:
         return self._main
 
 
+def test_subagents_get_the_agents_output_cap():
+    caps: dict[str, int] = {}
+
+    class CapBackend(RoutingBackend):
+        def generate(self, *, system, transcript, tools, max_tokens, on_retry=None):
+            marker = next((m for m, _ in self._routes if m in system), "main")
+            with self._lock:
+                caps[marker] = max_tokens
+            return super().generate(system=system, transcript=transcript, tools=tools,
+                                    max_tokens=max_tokens, on_retry=on_retry)
+
+    backend = CapBackend(_text(VALID_TEXT))
+    session = MagicMock()
+    session.dispatch.side_effect = lambda name, inp: '{"ok": true}'
+    agent = ReproAgent(backend, max_tokens=5000)
+    with patch.object(agent_module, "ReproToolSession", return_value=session):
+        agent.run(mode="reproduce_deep", pdf_path="/tmp/p.pdf", pdf_source="p.pdf",
+                  paper_title="X", workdir="/w", step_budget=10)
+    # Every sub-agent that ran asked for the same room as the main loop.
+    assert {_SUMMARIZE_MARKER, _REPO_MARKER, _CLAIMS_MARKER, _ENV_MARKER,
+            _VERIFY_MARKER, _CRITIQUE_MARKER, _INTEGRITY_MARKER, "main"} <= set(caps)
+    assert set(caps.values()) == {5000}
+
+
 def _hit(calls, marker):
     return any(marker in c for c in calls)
 

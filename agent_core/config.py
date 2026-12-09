@@ -145,7 +145,7 @@ class Config:
             "openai",
             "max_completion_tokens",
             "OPENAI_MAX_COMPLETION_TOKENS",
-            2048,
+            8192,
         )
 
     @property
@@ -203,7 +203,7 @@ class Config:
             "gemini",
             "max_output_tokens",
             "GEMINI_MAX_OUTPUT_TOKENS",
-            2048,
+            8192,
         )
 
     @property
