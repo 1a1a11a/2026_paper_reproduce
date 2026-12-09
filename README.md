@@ -28,7 +28,7 @@ python repro_cli.py run --pdf paper.pdf --mode reproduce
 # reproduce-deep — also plan an evaluation of the paper's claims and verify each one
 python repro_cli.py run --pdf paper.pdf --mode reproduce-deep
 
-# A paper URL works too (it is downloaded first)
+# A paper URL works too (it is downloaded first; arXiv /abs/ pages are mapped to the PDF)
 python repro_cli.py run --pdf https://arxiv.org/pdf/2401.01234.pdf --mode reproduce-deep
 
 # Give a repo hint if the paper doesn't print one (both modes still verify it)
@@ -43,7 +43,14 @@ By default the agent executes on the **local machine** (in `--workdir`, `repro_w
 by default) via subprocess, guarded by a dangerous-command safety filter and a
 secret-stripping environment. Point `--vm-host` at an SSH host to isolate execution on a
 dedicated (e.g. GPU) machine — the SSH target can come from the `--vm-*` flags or from `VM_*`
-in `.env` / `ae_config.toml` (flags win).
+in `.env` / `ae_config.toml` (flags win). On an SSH host, clones and commands run in
+`--remote-workdir` (`~/repro_workspace` by default), while a paper URL is still downloaded
+into the local `--workdir`.
+
+The step budget is a cap on shell commands for the **whole run**: reconnecting to the VM does
+not reset it, and the sub-agents' commands (environment check, claim adjudicators, integrity
+auditor) count against it too. The integrity auditor always gets at least 8 commands, even
+when the main loop has used the rest.
 
 ## Two modes
 
@@ -83,16 +90,17 @@ repository's own commands on this machine; choose the VM target to run them remo
 
 | Option | Description |
 |--------|-------------|
-| `--pdf PATH_OR_URL` | The paper PDF (required). A URL is downloaded into `--workdir`. |
+| `--pdf PATH_OR_URL` | The paper PDF (required). A URL is downloaded into `--workdir`; a download that is not a PDF (a landing or login page) is rejected. |
 | `--mode reproduce\|reproduce-deep` | Which mode to run (default `reproduce`). |
 | `--repo URL` | Optional repository hint when the paper doesn't print one. |
 | `-o, --output FILE` | Report path (default `repro_report_<mode>.md`). A `.json` sidecar is written alongside Markdown. |
 | `--pdf-report/--no-pdf-report` | Also render a PDF report next to the Markdown (default on; needs `reportlab`). |
-| `--workdir DIR` | Where clones and outputs go (default `repro_workspace`). |
-| `--step-budget N` | Max shell commands the agent may run (default 60). |
+| `--workdir DIR` | Local directory for the downloaded PDF, and for clones and commands in a local run (default `repro_workspace`). |
+| `--remote-workdir DIR` | Where clones and commands go on an SSH host (default `~/repro_workspace`). |
+| `--step-budget N` | Max shell commands for the whole run, sub-agents included (default `VM_STEP_BUDGET` from `.env` / `ae_config.toml`, else 60). |
 | `--max-iterations N` | Max agent loop iterations (default 200). |
 | `--vm-host/--vm-user/--vm-key/--vm-password/--vm-port` | Run on a remote SSH host instead of locally. |
-| `--resume/--no-resume` | Resume from a checkpoint if one exists (checkpoints are written next to the report). |
+| `--resume/--no-resume` | Resume from a checkpoint if one exists (checkpoints are written next to the report; default off). |
 
 ## Output files
 
@@ -103,6 +111,10 @@ For `--output report.md` the CLI writes:
 - `report.json` — the same report as structured JSON (machine-readable),
 - `report.actions.log` — a timestamped live log of every model/tool step,
 - `report.checkpoint.json` — resume state during the run (deleted on success).
+
+If the model never writes a parseable final report (it ran out of iterations, or kept
+replying without one), the CLI still writes an `inconclusive` report assembled from the
+evidence gathered so far, keeps the checkpoint, and tells you to re-run with `--resume`.
 
 ## Configuration
 
@@ -131,6 +143,10 @@ and lower `rate_limit_retries` if you prefer to fail fast instead of waiting thr
 429s. If your OpenAI-compatible proxy returns HTTP 429 or quota errors, lower
 `max_completion_tokens` and set `request_interval_seconds` to `1.0`–`3.0`.
 
+Transient failures (HTTP 5xx, "overloaded", dropped connections) are retried on their own
+budget, separate from 429s: `ANTHROPIC_TRANSIENT_RETRIES`, `OPENAI_TRANSIENT_RETRIES` or
+`GEMINI_TRANSIENT_RETRIES` (default 4).
+
 Set `GITHUB_TOKEN` to raise the GitHub API rate limit used by repo inspection and search.
 Set `GITLAB_TOKEN` for private or self-hosted GitLab repo inspection.
 
@@ -154,8 +170,9 @@ these (auto-detected; `WEB_SEARCH_ENGINE=serper|google|duckduckgo` forces one):
      **"Search the entire web"** toggle (you can then remove the placeholder site).
      Copy the **Search engine ID** (`cx`) shown there.
 
-Long or VM-heavy runs are checkpointed to `<report>.checkpoint.json` after each iteration and
-resume automatically if the run is restarted; the file is deleted once the run completes.
+Long or VM-heavy runs are checkpointed to `<report>.checkpoint.json` after each iteration;
+re-run the same command with `--resume` to continue from it. A checkpoint is only resumed for
+the same paper and mode, and the file is deleted once the run completes.
 
 ## Architecture
 

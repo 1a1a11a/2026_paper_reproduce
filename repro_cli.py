@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 import click
 import httpx
@@ -51,6 +52,10 @@ console = Console()
 
 # CLI mode label -> internal mode used by the agent/prompts/report.
 _MODE_MAP = {"reproduce": "reproduce", "reproduce-deep": "reproduce_deep"}
+
+_DEFAULT_STEP_BUDGET = 60
+_DEFAULT_REMOTE_WORKDIR = "~/repro_workspace"
+_LOCAL_HOSTS = ("local", "localhost", "127.0.0.1")
 
 
 # ---------------------------------------------------------------------------
@@ -82,23 +87,50 @@ def _build_agent(max_iterations: int) -> ReproAgent:
 # PDF input resolution
 # ---------------------------------------------------------------------------
 
+# arXiv abstract pages (/abs/<id>) are HTML; the PDF lives at /pdf/<id>.
+_ARXIV_ABS_RE = re.compile(r"^(https?://(?:www\.|export\.)?arxiv\.org)/abs/(.+)$", re.IGNORECASE)
+# A PDF starts with "%PDF-", possibly after a little leading junk.
+_PDF_MAGIC_WINDOW = 1024
+
+
+def _normalize_pdf_url(url: str) -> str:
+    """Rewrite paper-page URLs that serve HTML to the URL of their PDF."""
+    match = _ARXIV_ABS_RE.match(url.strip())
+    if match:
+        return f"{match.group(1)}/pdf/{match.group(2)}"
+    return url
+
+
 def _resolve_pdf(pdf: str, workdir: Path) -> tuple[str, str]:
     """Return (local_path, source_label). Downloads URLs into ``workdir``."""
     if pdf.startswith(("http://", "https://")):
         workdir.mkdir(parents=True, exist_ok=True)
         dest = workdir / "input_paper.pdf"
-        console.print(f"[dim]Downloading PDF from {pdf}[/dim]")
+        url = _normalize_pdf_url(pdf)
+        console.print(f"[dim]Downloading PDF from {url}[/dim]")
+        head = b""
         try:
             with httpx.stream(
-                "GET", pdf, follow_redirects=True, timeout=60,
+                "GET", url, follow_redirects=True, timeout=60,
                 headers={"User-Agent": "repro-agent/1.0"},
             ) as response:
                 response.raise_for_status()
                 with open(dest, "wb") as handle:
                     for chunk in response.iter_bytes():
+                        if len(head) < _PDF_MAGIC_WINDOW:
+                            head += chunk[: _PDF_MAGIC_WINDOW - len(head)]
                         handle.write(chunk)
         except httpx.HTTPError as exc:
             raise click.ClickException(f"Failed to download PDF: {exc}") from exc
+        if b"%PDF" not in head:
+            # Usually a landing page, a login wall or a captcha. Reading it as a
+            # paper would produce a confident report about the wrong text.
+            dest.unlink(missing_ok=True)
+            preview = head[:60].decode("utf-8", errors="replace").strip()
+            raise click.ClickException(
+                f"The download from {url} is not a PDF (it starts with {preview!r}). "
+                "Pass the paper's direct PDF link, or download it and pass the local file."
+            )
         return str(dest), pdf
 
     path = Path(pdf).expanduser()
@@ -146,7 +178,7 @@ def _build_vm_context(
     step_budget: int,
 ) -> VMContext:
     """Local subprocess execution by default; SSH when --vm-host is given."""
-    if vm_host and vm_host.lower() not in ("local", "localhost", "127.0.0.1"):
+    if vm_host and vm_host.lower() not in _LOCAL_HOSTS:
         return VMContext(
             host=vm_host,
             user=vm_user or os.environ.get("USER", "user"),
@@ -156,6 +188,22 @@ def _build_vm_context(
             step_budget=step_budget,
         )
     return VMContext(host="local", user="local", step_budget=step_budget)
+
+
+def _resolve_step_budget(flag: Optional[int], cfg: Config) -> int:
+    """--step-budget wins; otherwise VM_STEP_BUDGET (.env / ae_config.toml); else 60."""
+    if flag is not None:
+        return flag
+    configured = cfg.configured_vm_step_budget()
+    if configured is None:
+        return _DEFAULT_STEP_BUDGET
+    if configured < 1:
+        console.print(
+            f"[yellow]Ignoring VM_STEP_BUDGET={configured} (must be at least 1); "
+            f"using {_DEFAULT_STEP_BUDGET}.[/yellow]"
+        )
+        return _DEFAULT_STEP_BUDGET
+    return configured
 
 
 # ---------------------------------------------------------------------------
@@ -220,9 +268,24 @@ def cli() -> None:
     "--pdf-report/--no-pdf-report", "make_pdf", default=True, show_default=True,
     help="Also render a PDF report next to the Markdown (requires reportlab).",
 )
-@click.option("--workdir", default="repro_workspace", show_default=True, help="Directory for clones and outputs.")
-@click.option("--step-budget", default=60, show_default=True, help="Max shell commands the agent may run.")
-@click.option("--max-iterations", default=200, show_default=True, help="Max agent loop iterations.")
+@click.option(
+    "--workdir", default="repro_workspace", show_default=True,
+    help="Local directory for downloads, clones and outputs (also where commands run "
+    "in a local run).",
+)
+@click.option(
+    "--remote-workdir", default=_DEFAULT_REMOTE_WORKDIR, show_default=True,
+    help="Directory on the remote VM where clones and commands run (SSH runs only).",
+)
+@click.option(
+    "--step-budget", type=click.IntRange(min=1), default=None,
+    help="Max shell commands for the whole run, sub-agents included "
+    "[default: VM_STEP_BUDGET from .env / ae_config.toml, else 60].",
+)
+@click.option(
+    "--max-iterations", type=click.IntRange(min=1), default=200, show_default=True,
+    help="Max agent loop iterations.",
+)
 @click.option("--vm-host", default="", help="Remote SSH host (omit to run locally).")
 @click.option("--vm-user", default="", help="Remote SSH user.")
 @click.option("--vm-key", default="", help="Path to SSH private key.")
@@ -236,7 +299,8 @@ def run(
     output: str,
     make_pdf: bool,
     workdir: str,
-    step_budget: int,
+    remote_workdir: str,
+    step_budget: Optional[int],
     max_iterations: int,
     vm_host: str,
     vm_user: str,
@@ -279,6 +343,7 @@ def run(
     # CLI flags win; otherwise fall back to VM_* from .env / ae_config.toml so a
     # configured remote host is honored without repeating it on every invocation.
     cfg = Config()
+    step_budget = _resolve_step_budget(step_budget, cfg)
     vm_host = vm_host or cfg.vm_host
     vm_user = vm_user or cfg.vm_user
     vm_key = vm_key or cfg.vm_key_path
@@ -294,7 +359,8 @@ def run(
     # falling back to local execution, and so the banner reflects the *actual*
     # connection, not the intended target. (host="local" — via --vm-host local or
     # no VM configured — is an intentional local run, so skip the probe.)
-    if vm_context.host.lower() not in ("local", "localhost", "127.0.0.1"):
+    is_remote = vm_context.host.lower() not in _LOCAL_HOSTS
+    if is_remote:
         from agent_core.tools.vm import VMExecutor
 
         probe = VMExecutor(vm_context)
@@ -310,9 +376,14 @@ def run(
                 "this machine on purpose."
             )
         where = f"{vm_context.user}@{vm_context.host} [ssh verified]"
+        # The local workspace path means nothing on the remote machine: commands
+        # and clones there go to --remote-workdir instead.
+        run_workdir = (remote_workdir or "").strip() or _DEFAULT_REMOTE_WORKDIR
     else:
         where = "local machine"
+        run_workdir = str(workdir_path)
     console.print(f"[bold]Mode:[/bold] {mode}  [bold]Executing on:[/bold] {where}")
+    console.print(f"[bold]Workdir:[/bold] {run_workdir}  [bold]Step budget:[/bold] {step_budget}")
     console.print(f"[bold]Paper:[/bold] {title}")
 
     agent = _build_agent(max_iterations)
@@ -325,7 +396,7 @@ def run(
             pdf_path=pdf_path,
             pdf_source=pdf_source,
             paper_title=title,
-            workdir=str(workdir_path),
+            workdir=run_workdir,
             vm_context=vm_context,
             step_budget=step_budget,
             repo_hint=repo_hint or None,
@@ -362,6 +433,15 @@ def run(
 
     console.print(f"\n[green]Reports written:[/green] {', '.join(written)}")
     _print_summary(report)
+    if Path(checkpoint_path).exists():
+        # The agent keeps its checkpoint only when the run ended without a
+        # usable final report; the report above is a fallback assembled from
+        # the evidence gathered so far.
+        console.print(
+            "[yellow]The agent did not produce a final report, so this report was assembled "
+            "from the evidence gathered so far. Re-run the same command with --resume to "
+            f"continue from the checkpoint ({checkpoint_path}).[/yellow]"
+        )
 
 
 if __name__ == "__main__":

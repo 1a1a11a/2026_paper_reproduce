@@ -99,6 +99,18 @@ class Config:
     def vm_step_budget(self) -> int:
         return self._get_int("vm", "step_budget", "VM_STEP_BUDGET", 50)
 
+    def configured_vm_step_budget(self) -> Optional[int]:
+        """VM_STEP_BUDGET as configured (env or ae_config.toml), or None if unset or not an int.
+
+        Unlike ``vm_step_budget`` this does not apply a default, so a caller with
+        its own default can tell "not configured" apart from "configured as 50".
+        """
+        value = self._get("vm", "step_budget", "VM_STEP_BUDGET", "").strip()
+        try:
+            return int(value) if value else None
+        except ValueError:
+            return None
+
     # -- HotCRP settings --
 
     @property
