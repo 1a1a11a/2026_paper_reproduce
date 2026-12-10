@@ -47,6 +47,8 @@ from paper_agent.tools import REPRO_TOOL_DEFINITIONS
 from paper_agent.tools.session import ReproToolSession
 
 _SUB_MAX_ITERATIONS = 12
+# Output cap for a sub-agent call when the caller passes none; ReproAgent passes
+# its own configured cap, so a sub-agent's reply has the same room as the main loop's.
 _SUB_MAX_TOKENS = 2048
 
 
@@ -113,6 +115,7 @@ def run_tool_subagent(
     label: str,
     max_iterations: int = _SUB_MAX_ITERATIONS,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
     final_prompt: Optional[str] = None,
 ) -> str:
     """Run a bounded tool loop restricted to ``allowed_tools``; return final text.
@@ -139,7 +142,7 @@ def run_tool_subagent(
             system=system,
             transcript=transcript,
             tools=tools,
-            max_tokens=_SUB_MAX_TOKENS,
+            max_tokens=max_tokens or _SUB_MAX_TOKENS,
             on_retry=lambda m: _emit(action_logger, m),
         )
 
@@ -244,6 +247,7 @@ def summarize_paper(
     paper_title: str,
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run the summarization sub-agent; return a summary dict (empty-ish on failure)."""
     _emit(action_logger, "Sub-agent: summarizing the paper")
@@ -256,6 +260,7 @@ def summarize_paper(
             backend, session, system=_SUMMARY_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
             label="summarize_paper", action_logger=action_logger,
+            max_tokens=max_tokens,
             final_prompt=_final_prompt("paper_summary"),
         )
     except Exception as exc:  # noqa: BLE001 - degrade, never block the run
@@ -317,6 +322,7 @@ def find_repository(
     repo_hint: Optional[str] = None,
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run the repo-discovery sub-agent; return a repository dict.
 
@@ -361,6 +367,7 @@ def find_repository(
             ],
             tool_trace=tool_trace, label="find_repository",
             max_iterations=14, action_logger=action_logger,
+            max_tokens=max_tokens,
             final_prompt=_final_prompt("repository"),
         )
     except Exception as exc:  # noqa: BLE001
@@ -407,6 +414,7 @@ def extract_claims(
     abstract: str = "",
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> list[str]:
     """Run the claims-extraction sub-agent (deep mode); return a list of claim strings."""
     _emit(action_logger, "Sub-agent: extracting the paper's claims")
@@ -423,6 +431,7 @@ def extract_claims(
             backend, session, system=_CLAIMS_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
             label="extract_claims", action_logger=action_logger,
+            max_tokens=max_tokens,
             final_prompt=_final_prompt("claims"),
         )
     except Exception as exc:  # noqa: BLE001
@@ -498,6 +507,7 @@ def inspect_environment(
     summary: Optional[dict] = None,
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run the environment-inspector sub-agent; return an install/run plan dict."""
     _emit(action_logger, "Sub-agent: inspecting the environment")
@@ -515,6 +525,7 @@ def inspect_environment(
             ],
             tool_trace=tool_trace, label="inspect_environment",
             max_iterations=14, action_logger=action_logger,
+            max_tokens=max_tokens,
             final_prompt=_final_prompt("environment"),
         )
     except Exception as exc:  # noqa: BLE001
@@ -602,6 +613,7 @@ def verify_claim(
     prior: str = "",
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Adjudicate one claim against the run's evidence; return a claim-verdict dict."""
     _emit(action_logger, f"Sub-agent: verifying claim — {claim[:60]}")
@@ -626,6 +638,7 @@ def verify_claim(
             backend, session, system=_VERIFY_SYSTEM, user=user,
             allowed_tools=["read_local_pdf"], tool_trace=tool_trace,
             label="verify_claim", max_iterations=10, action_logger=action_logger,
+            max_tokens=max_tokens,
             final_prompt=_final_prompt("verdict"),
         )
         verdict = _coerce_verdict(_parse_tag(text, "verdict"), claim)
@@ -638,6 +651,7 @@ def verify_claim(
                 backend, session, system=_VERIFY_SYSTEM,
                 user=f"{user}\n\n{_VERIFY_RETRY}", allowed_tools=[], tool_trace=tool_trace,
                 label="verify_claim", max_iterations=1, action_logger=action_logger,
+                max_tokens=max_tokens,
             )
             verdict = _coerce_verdict(_parse_tag(retry_text, "verdict"), claim)
     except Exception as exc:  # noqa: BLE001
@@ -679,6 +693,7 @@ def critique_report(
     evidence_digest: str = "",
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run the report-critic sub-agent; return a critique dict."""
     _emit(action_logger, "Sub-agent: critiquing the report")
@@ -700,6 +715,7 @@ def critique_report(
             backend, session, system=_CRITIQUE_SYSTEM, user=user,
             allowed_tools=[], tool_trace=tool_trace,
             label="critique_report", max_iterations=2, action_logger=action_logger,
+            max_tokens=max_tokens,
         )
     except Exception as exc:  # noqa: BLE001
         _emit(action_logger, f"Sub-agent critique_report failed: {exc}")
@@ -835,6 +851,7 @@ def audit_integrity(
     workdir: str = "",
     tool_trace: Optional[list[dict]] = None,
     action_logger: Optional[Callable[[str], None]] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Adversarially audit the artifact for unspoken evaluation tricks.
 
@@ -879,6 +896,7 @@ def audit_integrity(
             ],
             tool_trace=tool_trace, label="audit_integrity",
             max_iterations=16, action_logger=action_logger,
+            max_tokens=max_tokens,
             final_prompt=_final_prompt("integrity"),
         )
     except Exception as exc:  # noqa: BLE001

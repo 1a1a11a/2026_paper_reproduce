@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
 from typing import Any, Callable, Optional
 
@@ -137,12 +138,61 @@ class AnthropicBackend(LLMBackend):
 # OpenAI-compatible
 # ---------------------------------------------------------------------------
 
+# How a server says the requested output cap is more than the model allows:
+# "...supports at most 4096 completion tokens" (OpenAI); or "maximum context
+# length is 8192 tokens. However, you requested 10240 tokens (1840 in the
+# messages, 208 in the functions, and 8192 in the completion)" (OpenAI, vLLM);
+# or "maximum context length is 8192 tokens and your request has 2048 input
+# tokens" (newer vLLM).
+_MODEL_OUTPUT_LIMIT_RE = re.compile(r"at most (\d+) completion tokens", re.IGNORECASE)
+_CONTEXT_LENGTH_RE = re.compile(r"maximum context length is (\d+) tokens", re.IGNORECASE)
+_REQUESTED_RE = re.compile(
+    r"you requested (\d+) tokens \([^)]*?(\d+) in the completion", re.IGNORECASE
+)
+_INPUT_TOKENS_RE = re.compile(r"has (\d+) input tokens", re.IGNORECASE)
+# Less room than this after the prompt means the context is all but full: let
+# the error stand rather than return a reply cut off after a few words.
+_MIN_RETRY_COMPLETION_TOKENS = 256
+
+
+def _allowed_completion_tokens(exc: Exception, requested: int) -> tuple[Optional[int], bool]:
+    """(cap the server allows, whether it holds for every request) from its error.
+
+    ``(None, False)`` when the error is not about the requested output cap, or
+    names no usable lower cap.
+    """
+    text = str(exc)
+    match = _MODEL_OUTPUT_LIMIT_RE.search(text)
+    if match:
+        allowed = int(match.group(1))
+        return (allowed, True) if 0 < allowed < requested else (None, False)
+    context = _CONTEXT_LENGTH_RE.search(text)
+    if not context:
+        return None, False
+    # The room left after this prompt (tool definitions included); later,
+    # longer prompts leave less, so this holds for this request only.
+    requested_match = _REQUESTED_RE.search(text)
+    input_match = _INPUT_TOKENS_RE.search(text)
+    if requested_match:
+        prompt = int(requested_match.group(1)) - int(requested_match.group(2))
+    elif input_match:
+        prompt = int(input_match.group(1))
+    else:
+        return None, False
+    allowed = int(context.group(1)) - prompt
+    if _MIN_RETRY_COMPLETION_TOKENS <= allowed < requested:
+        return allowed, False
+    return None, False
+
+
 class OpenAIBackend(LLMBackend):
     name = "openai"
 
     def __init__(self, client, model: str) -> None:
         super().__init__(model, policy=RateLimitPolicy(prefix="OPENAI"))
         self.client = client
+        # The model's own output limit, once a server has named it.
+        self._output_limit: Optional[int] = None
 
     def generate(
         self,
@@ -156,6 +206,8 @@ class OpenAIBackend(LLMBackend):
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         for turn in transcript:
             messages.extend(self._render_turn(turn))
+        if self._output_limit:
+            max_tokens = min(max_tokens, self._output_limit)
         kwargs: dict[str, Any] = dict(
             model=self.model,
             max_completion_tokens=max_tokens,
@@ -163,9 +215,32 @@ class OpenAIBackend(LLMBackend):
         )
         if tools:
             kwargs["tools"] = _openai_tool_definitions(tools)
-        response = self._policy.call(
-            lambda: self.client.chat.completions.create(**kwargs), on_retry=on_retry
-        )
+        # A model that allows fewer output tokens than the configured cap (an
+        # older OpenAI model, a small-context local model) rejects the request
+        # outright; ask again with the cap its error names. Each correction
+        # lowers the cap, and a model can name two limits (its own output limit,
+        # then the room its context leaves), so at most two corrections.
+        corrections = 0
+        while True:
+            try:
+                response = self._policy.call(
+                    lambda: self.client.chat.completions.create(**kwargs), on_retry=on_retry
+                )
+                break
+            except Exception as exc:
+                requested = kwargs["max_completion_tokens"]
+                allowed, model_wide = _allowed_completion_tokens(exc, requested)
+                if allowed is None or corrections == 2:
+                    raise
+                corrections += 1
+                if model_wide:
+                    self._output_limit = allowed
+                if on_retry is not None:
+                    on_retry(
+                        f"OpenAI-compatible model allows at most {allowed} output tokens "
+                        f"(requested {requested}); retrying with {allowed}"
+                    )
+                kwargs["max_completion_tokens"] = allowed
         return self._parse(response)
 
     @staticmethod

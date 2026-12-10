@@ -936,6 +936,7 @@ class ReproAgent:
             return summarize_paper(
                 self.backend, session, paper_title=paper_title,
                 tool_trace=traces["summarize_paper"], action_logger=self.action_logger,
+                max_tokens=self._max_tokens,
             )
 
         # ``summary`` is passed only in the serialized branch, where it has already
@@ -949,6 +950,7 @@ class ReproAgent:
                 summary=summary, abstract=abstract,
                 link_hints=link_hints, repo_hint=repo_hint,
                 tool_trace=traces["find_repository"], action_logger=self.action_logger,
+                max_tokens=self._max_tokens,
             )
 
         def _claims(summary: Optional[dict] = None) -> list[str]:
@@ -957,6 +959,7 @@ class ReproAgent:
                 paper_title=(summary or {}).get("title") or paper_title,
                 summary=summary, abstract=abstract,
                 tool_trace=traces["extract_claims"], action_logger=self.action_logger,
+                max_tokens=self._max_tokens,
             )
 
         # Parallelize the independent sub-agents — UNLESS a request interval is
@@ -999,6 +1002,7 @@ class ReproAgent:
             env_plan = inspect_environment(
                 self.backend, session, repo_url=repo_url, summary=summary,
                 tool_trace=env_trace, action_logger=self.action_logger,
+                max_tokens=self._max_tokens,
             )
             tool_trace.extend(env_trace)
 
@@ -1116,6 +1120,7 @@ class ReproAgent:
             workdir=workdir,
             tool_trace=tool_trace,
             action_logger=self.action_logger,
+            max_tokens=self._max_tokens,
         )
         report.integrity_concerns = [
             IntegrityConcern(**concern) for concern in result.get("concerns", [])
@@ -1184,6 +1189,7 @@ class ReproAgent:
                 self.backend, session, claim=claims[index], evidence_digest=digest,
                 prior=_prior_text(priors[index]),
                 tool_trace=traces[index], action_logger=self.action_logger,
+                max_tokens=self._max_tokens,
             )
 
         # Read-only, so parallel unless request spacing is configured (same rule
@@ -1239,6 +1245,7 @@ class ReproAgent:
             report_json=json.dumps(compact, indent=2, ensure_ascii=False),
             evidence_digest=_evidence_digest(report, tool_trace, max_chars=10000),
             tool_trace=tool_trace, action_logger=self.action_logger,
+            max_tokens=self._max_tokens,
         )
         if not crit:
             return report
